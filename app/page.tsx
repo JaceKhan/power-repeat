@@ -66,7 +66,7 @@ const READING_WORDS_PER_MINUTE = 135;
 const LONG_HOMEWORK_READING_SEC = 150;
 const assignmentModeOptions: Array<{ value: AssignmentMode; label: string; helper: string }> = [
   { value: "single", label: "통 배정", helper: "한 번에 전체 본문" },
-  { value: "split", label: "구간 분할", helper: "긴 본문만 · 여러 날짜에 나눠 제출" },
+  { value: "split", label: "구간 분할", helper: "긴 본문일 때 권장 · 여러 날짜에 나눠 제출" },
   { value: "repeat", label: "통 반복", helper: "전체 본문을 여러 번 반복" }
 ];
 const calendarWeekdayLabels = ["월", "화", "수", "목", "금", "토", "일"];
@@ -130,6 +130,7 @@ const getGradeClassName = (grade: Submission["grade"] | "F") =>
   }`;
 
 type CalendarDayTone = "none" | "pending" | "resubmit" | "B" | "A" | "A+";
+type StudentCalendarTone = "none" | "todo" | "done" | "resubmit";
 
 type CalendarDayBlock = {
   sessionId: string;
@@ -146,7 +147,24 @@ const gradeRank: Record<Submission["grade"], number> = {
 
 const MAX_CALENDAR_DAY_BLOCKS = 3;
 
-const toToneClassName = (tone: CalendarDayTone) => (tone === "A+" ? "aplus" : tone);
+const toStudentCalendarTone = (tone: CalendarDayTone): StudentCalendarTone => {
+  if (tone === "none") {
+    return "none";
+  }
+  if (tone === "resubmit") {
+    return "resubmit";
+  }
+  if (tone === "pending") {
+    return "todo";
+  }
+  return "done";
+};
+
+const studentCalendarToneLabel: Record<Exclude<StudentCalendarTone, "none">, string> = {
+  todo: "할 일",
+  done: "완료",
+  resubmit: "재제출"
+};
 
 const getSessionCalendarTone = (
   item: VisibleSession,
@@ -394,6 +412,8 @@ export default function Home() {
   const [assignStep, setAssignStep] = useState<AssignStep>(1);
   const [assignSuccessTitle, setAssignSuccessTitle] = useState("");
   const [splitPromptOpen, setSplitPromptOpen] = useState(false);
+  const [isStudentPreview, setIsStudentPreview] = useState(false);
+  const [prepSegmentsExpanded, setPrepSegmentsExpanded] = useState(false);
   const [statusClassFilter, setStatusClassFilter] = useState("all");
   const [form, setForm] = useState<AssignmentForm>(() => getInitialAssignmentForm());
   const [classForm, setClassForm] = useState({
@@ -519,6 +539,13 @@ export default function Home() {
 
   const prepCompleted =
     prepSegments.length > 0 && completedSegmentIds.length >= prepSegments.length;
+  const incompletePrepSegments = useMemo(
+    () => prepSegments.filter((segment) => !completedSegmentIds.includes(segment.id)),
+    [completedSegmentIds, prepSegments]
+  );
+  const visiblePrepSegments = prepSegmentsExpanded ? prepSegments : incompletePrepSegments;
+
+  const isStudentFacing = activeRole === "student" || currentUser?.role === "student";
 
   const canImproveCurrentSubmission = Boolean(
     selectedSession &&
@@ -1120,6 +1147,11 @@ export default function Home() {
             [selectedSession.id]: [...currentSegments, segmentId]
           };
         });
+      } else if (prepSegments.length) {
+        setCompletedPrepSegments((current) => ({
+          ...current,
+          [selectedSession.id]: prepSegments.map((segment) => segment.id)
+        }));
       }
     };
     utterance.onerror = () => {
@@ -1218,6 +1250,9 @@ export default function Home() {
     setSelectedStudentId("");
     setSelectedAssignmentId("");
     setSelectedSessionId("");
+    setIsStudentPreview(false);
+    setActiveRole("teacher");
+    setStudentView("calendar");
     resetRecording();
     await loadState();
     setNotice("로그아웃되었습니다.");
@@ -1461,7 +1496,7 @@ export default function Home() {
   };
 
   const selectAssignmentMode = (mode: AssignmentMode) => {
-    if (mode === "split" && !isLongHomeworkPassage(form.passage)) {
+    if (mode === "split" && form.passage.trim() && !isLongHomeworkPassage(form.passage)) {
       setNotice("구간 분할은 긴 숙제만 사용할 수 있습니다. 짧은 본문은 통 배정을 사용해 주세요.");
       return;
     }
@@ -1473,9 +1508,9 @@ export default function Home() {
     const suggestedCount = getSuggestedSplitSessionCount(form.passage);
     changeAssignmentMode("split", { sessionCount: suggestedCount });
     setSplitPromptOpen(false);
-    setAssignStep(3);
+    setAssignStep(4);
     setNotice(
-      `구간 분할로 설정했습니다. 달력에서 배정일을 ${suggestedCount}개 고르면 ${suggestedCount}회차로 나눠집니다.`
+      `구간 분할로 설정했습니다. 배정일이 ${suggestedCount}개보다 적으면 2단계에서 날짜를 더 골라 주세요.`
     );
   };
 
@@ -1484,7 +1519,7 @@ export default function Home() {
       changeAssignmentMode("single");
     }
     setSplitPromptOpen(false);
-    setAssignStep(3);
+    setAssignStep(4);
   };
 
   const selectTeacherCalendarDate = (dateString: string) => {
@@ -1519,6 +1554,7 @@ export default function Home() {
   const openHomeworkRecord = (item: VisibleSession) => {
     selectHomeworkSession(item);
     setSelectedCalendarDate(getSessionAssignedDate(item.session));
+    setPrepSegmentsExpanded(false);
     setStudentView("record");
   };
 
@@ -1563,23 +1599,23 @@ export default function Home() {
     if (assignStep !== 4) {
       return;
     }
-    if (!form.bookName.trim() || !form.passageTitle.trim() || !form.passage.trim()) {
-      setNotice("책이름, 본문제목, 본문은 필수입니다.");
-      setAssignStep(form.passage.trim() ? 1 : 2);
-      return;
-    }
     if (!form.className.trim()) {
       setNotice("배정할 반을 선택해 주세요.");
-      setAssignStep(3);
+      setAssignStep(1);
       return;
     }
     if (form.targetType === "students" && !form.studentIds.length) {
       setNotice("개별 학생 배정을 선택했다면 학생을 한 명 이상 선택해 주세요.");
-      setAssignStep(3);
+      setAssignStep(1);
       return;
     }
     if (!form.sessionDrafts.length || form.sessionDrafts.some((session) => !session.assignedDate)) {
       setNotice("달력에서 배정할 요일을 하나 이상 선택해 주세요.");
+      setAssignStep(2);
+      return;
+    }
+    if (!form.bookName.trim() || !form.passageTitle.trim() || !form.passage.trim()) {
+      setNotice("책이름, 본문제목, 본문은 필수입니다.");
       setAssignStep(3);
       return;
     }
@@ -1589,7 +1625,7 @@ export default function Home() {
     if (assignmentMode !== form.mode) {
       changeAssignmentMode("single");
       setNotice("짧은 본문은 구간 분할할 수 없어 통 배정으로 변경했습니다. 다시 확인해 주세요.");
-      setAssignStep(3);
+      setAssignStep(2);
       return;
     }
 
@@ -1675,45 +1711,75 @@ export default function Home() {
   };
 
   const goToAssignStep = (step: AssignStep) => {
-    if (step > 1 && (!form.bookName.trim() || !form.passageTitle.trim())) {
-      setNotice("1단계에서 책이름과 본문제목을 먼저 입력해 주세요.");
+    if (step > 1 && !form.className.trim()) {
+      setNotice("1단계에서 반을 먼저 선택해 주세요.");
       setAssignStep(1);
       return;
     }
-    if (step > 2 && !form.passage.trim()) {
-      setNotice("2단계에서 학생이 읽을 본문을 입력하거나 편집해 주세요.");
-      setAssignStep(2);
+    if (step > 1 && form.targetType === "students" && !form.studentIds.length) {
+      setNotice("1단계에서 개별 배정할 학생을 한 명 이상 선택해 주세요.");
+      setAssignStep(1);
       return;
     }
     if (
-      step === 3 &&
-      assignStep <= 2 &&
+      step > 2 &&
+      (!form.sessionDrafts.length || form.sessionDrafts.some((session) => !session.assignedDate))
+    ) {
+      setNotice("2단계에서 달력으로 배정일을 하나 이상 선택해 주세요.");
+      setAssignStep(2);
+      return;
+    }
+    if (step > 3 && (!form.bookName.trim() || !form.passageTitle.trim() || !form.passage.trim())) {
+      setNotice("3단계에서 책이름, 본문제목, 본문을 입력해 주세요.");
+      setAssignStep(3);
+      return;
+    }
+    if (step > 3 && form.mode === "split" && !isLongHomeworkPassage(form.passage)) {
+      changeAssignmentMode("single");
+      setNotice("짧은 본문은 통 배정으로 진행합니다. 구간 분할은 긴 숙제만 사용할 수 있습니다.");
+    }
+    if (
+      step === 4 &&
+      assignStep === 3 &&
       isLongHomeworkPassage(form.passage) &&
-      form.mode !== "split"
+      form.mode === "single"
     ) {
       setSplitPromptOpen(true);
       return;
     }
-    if (step >= 3 && form.mode === "split" && !isLongHomeworkPassage(form.passage)) {
-      changeAssignmentMode("single");
-      setNotice("짧은 본문은 통 배정으로 진행합니다. 구간 분할은 긴 숙제만 사용할 수 있습니다.");
-    }
-    if (step > 3 && form.targetType === "students" && !form.studentIds.length) {
-      setNotice("3단계에서 개별 배정할 학생을 한 명 이상 선택해 주세요.");
-      setAssignStep(3);
-      return;
-    }
-    if (
-      step > 3 &&
-      (!form.className.trim() ||
-        !form.sessionDrafts.length ||
-        form.sessionDrafts.some((session) => !session.assignedDate))
-    ) {
-      setNotice("3단계에서 반을 선택하고 달력에서 배정할 요일을 하나 이상 선택해 주세요.");
-      setAssignStep(3);
-      return;
-    }
     setAssignStep(step);
+  };
+
+  const openStudentPreview = () => {
+    const previewStudent =
+      form.targetType === "students" && form.studentIds.length
+        ? students.find((student) => student.id === form.studentIds[0])
+        : formClassStudents[0] ??
+          students.find((student) => student.className === form.className && student.active);
+
+    if (!previewStudent) {
+      setNotice("미리볼 학생이 없습니다. 반과 학생을 확인해 주세요.");
+      return;
+    }
+
+    setSelectedStudentId(previewStudent.id);
+    setSelectedCalendarDate("");
+    setStudentView("calendar");
+    setIsStudentPreview(true);
+    setActiveRole("student");
+    setNotice(`학생 화면 미리보기입니다. (${previewStudent.name}) “선생님 화면으로”로 돌아올 수 있어요.`);
+  };
+
+  const exitStudentPreview = () => {
+    setIsStudentPreview(false);
+    setActiveRole("teacher");
+    setTeacherCategory("content");
+    setAssignStep(4);
+    setStudentView("calendar");
+    setNotice("선생님 화면으로 돌아왔습니다.");
+    window.requestAnimationFrame(() => {
+      document.getElementById("assignment-create")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
   };
 
   const loadTemplateIntoForm = (template: PassageTemplate) => {
@@ -1735,7 +1801,7 @@ export default function Home() {
           : []
       };
     });
-    setAssignStep(2);
+    setAssignStep(3);
     setTeacherCategory("content");
     setNotice(
       template.passage.trim()
@@ -1892,14 +1958,30 @@ export default function Home() {
             반복을 통해 최고의 실력을 만드는 리딩녹음 숙제 제출프로그램
           </p>
         </div>
-        <div className="hero-card">
-          <span>전체 제출률</span>
-          <strong>{completionRate}%</strong>
-          <small>
-            {submittedCount}/{assignedSubmissionSlots} 제출 완료
-          </small>
-        </div>
+        {isStudentFacing ? (
+          <div className="student-hero-compact">
+            <span>남은 숙제</span>
+            <strong>{homeworkSummary.remaining}</strong>
+          </div>
+        ) : (
+          <div className="hero-card">
+            <span>전체 제출률</span>
+            <strong>{completionRate}%</strong>
+            <small>
+              {submittedCount}/{assignedSubmissionSlots} 제출 완료
+            </small>
+          </div>
+        )}
       </section>
+
+      {isStudentPreview ? (
+        <div className="student-preview-banner">
+          <span>학생 화면 미리보기 중입니다. 배정 내용이 학생에게 어떻게 보이는지 확인하세요.</span>
+          <button className="primary-button" type="button" onClick={exitStudentPreview}>
+            선생님 화면으로
+          </button>
+        </div>
+      ) : null}
 
       {notice ? (
         <button className="notice" type="button" onClick={() => setNotice("")}>
@@ -2079,7 +2161,7 @@ export default function Home() {
                 <p className="eyebrow">Teacher</p>
                 <h2>리딩 과제 배정</h2>
               </div>
-              <span className="badge">1→2→3→4 배정</span>
+              <span className="badge">반→날짜→본문→확인</span>
             </div>
             <div className="assign-steps assign-steps-four" aria-label="과제 배정 단계">
               <button
@@ -2088,7 +2170,7 @@ export default function Home() {
                 onClick={() => goToAssignStep(1)}
               >
                 <strong>1</strong>
-                <span>본문 선택</span>
+                <span>반 선택</span>
               </button>
               <button
                 className={assignStep === 2 ? "active" : ""}
@@ -2096,7 +2178,7 @@ export default function Home() {
                 onClick={() => goToAssignStep(2)}
               >
                 <strong>2</strong>
-                <span>본문 편집</span>
+                <span>날짜 선택</span>
               </button>
               <button
                 className={assignStep === 3 ? "active" : ""}
@@ -2104,7 +2186,7 @@ export default function Home() {
                 onClick={() => goToAssignStep(3)}
               >
                 <strong>3</strong>
-                <span>반·배정일</span>
+                <span>본문 입력</span>
               </button>
               <button
                 className={assignStep === 4 ? "active" : ""}
@@ -2112,7 +2194,7 @@ export default function Home() {
                 onClick={() => goToAssignStep(4)}
               >
                 <strong>4</strong>
-                <span>확인 배정</span>
+                <span>확인·미리보기</span>
               </button>
             </div>
             <form className="stack" onSubmit={createAssignment}>
@@ -2126,6 +2208,9 @@ export default function Home() {
                     <button className="primary-button" type="button" onClick={continueAssigning}>
                       이어서 다른 본문 배정
                     </button>
+                    <button type="button" onClick={openStudentPreview}>
+                      학생 화면으로 확인
+                    </button>
                     <button type="button" onClick={() => openAssignmentStatus()}>
                       과제 배정 현황 보기
                     </button>
@@ -2135,168 +2220,8 @@ export default function Home() {
               {assignStep === 1 ? (
                 <>
                   <p className="assign-step-copy">
-                    책·레벨·본문제목을 정하거나 템플릿을 불러오세요. 다음 단계가 본문 편집입니다.
+                    먼저 반과 배정 대상을 고르세요. 날짜와 본문은 다음 단계에서 정합니다.
                   </p>
-                  <label>
-                    책이름
-                    <input
-                      value={form.bookName}
-                      onChange={(event) => setForm((current) => ({ ...current, bookName: event.target.value }))}
-                      placeholder="예: Reading Explorer"
-                    />
-                  </label>
-                  <label>
-                    Level
-                    <div className="level-picker">
-                      {[1, 2, 3, 4, 5, 6].map((level) => (
-                        <button
-                          className={form.level === level ? "active" : ""}
-                          key={level}
-                          type="button"
-                          onClick={() => setForm((current) => ({ ...current, level }))}
-                        >
-                          Level {level}
-                        </button>
-                      ))}
-                    </div>
-                  </label>
-                  <label>
-                    본문제목
-                    <input
-                      value={form.passageTitle}
-                      onChange={(event) =>
-                        setForm((current) => ({ ...current, passageTitle: event.target.value }))
-                      }
-                      placeholder="예: The Great White"
-                    />
-                  </label>
-                  <label>
-                    제출 안내
-                    <textarea
-                      value={form.instructions}
-                      onChange={(event) =>
-                        setForm((current) => ({ ...current, instructions: event.target.value }))
-                      }
-                      rows={3}
-                    />
-                  </label>
-                  <div className="assign-template-inline">
-                    <div className="assign-passage-panel-heading">
-                      <h3>템플릿에서 불러오기</h3>
-                      <span>선택하면 바로 2. 본문 편집으로 이동합니다.</span>
-                    </div>
-                    <div className="template-list compact-template-list">
-                      {filteredTemplates.length ? (
-                        filteredTemplates.slice(0, 8).map((template) => (
-                          <button
-                            className="template-card"
-                            key={template.id}
-                            type="button"
-                            onClick={() => loadTemplateIntoForm(template)}
-                          >
-                            <strong>{template.passageTitle}</strong>
-                            <span>
-                              {template.bookName} / Level {template.level}
-                            </span>
-                            <small>
-                              {template.passage.trim()
-                                ? `${template.passage.trim().slice(0, 80)}${
-                                    template.passage.trim().length > 80 ? "…" : ""
-                                  }`
-                                : "본문 없음"}
-                            </small>
-                          </button>
-                        ))
-                      ) : (
-                        <p className="empty compact-empty">
-                          저장된 템플릿이 없습니다. 제목만 입력하고 다음에서 본문을 직접 적어 주세요.
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                  <div className="button-row">
-                    <button className="primary-button" type="button" onClick={() => goToAssignStep(2)}>
-                      다음: 본문 편집
-                    </button>
-                  </div>
-                </>
-              ) : null}
-
-              {assignStep === 2 ? (
-                <div className="assign-passage-step" id="assign-passage-step">
-                  <p className="assign-step-copy">
-                    학생이 읽을 본문입니다. 필요 없는 문장은 여기서 지운 뒤 배정하세요.
-                  </p>
-                  <div className="assign-summary">
-                    <strong>
-                      {form.bookName} / Level {form.level} / {form.passageTitle || "본문제목 없음"}
-                    </strong>
-                    <span>
-                      {form.passage.trim().length}자 · 듣기 구간 {formPrepSegments.length}개 · 예상 읽기{" "}
-                      {formatReadingMinutesLabel(estimateReadingDurationSec(form.passage))}
-                      {isLongHomeworkPassage(form.passage) ? " · 긴 숙제" : ""}
-                    </span>
-                  </div>
-                  <div className="assign-passage-panel">
-                    <div className="assign-passage-panel-heading">
-                      <h3>본문 편집</h3>
-                      <span>
-                        {form.passage.trim()
-                          ? isLongHomeworkPassage(form.passage)
-                            ? "긴 본문입니다. 다음 단계에서 구간 분할 여부를 확인할 수 있습니다."
-                            : "아래에서 문장을 삭제·수정할 수 있습니다."
-                          : "본문이 비어 있습니다. 직접 입력해 주세요."}
-                      </span>
-                    </div>
-                    <textarea
-                      id="assign-passage-editor"
-                      className="assign-passage-editor"
-                      value={form.passage}
-                      onChange={(event) =>
-                        updateAssignmentForm({ passage: event.target.value }, { resetRanges: true })
-                      }
-                      placeholder="학생들이 녹음해야 할 영어 본문을 입력하세요."
-                      rows={16}
-                    />
-                  </div>
-                  <div className="button-row">
-                    <button type="button" onClick={() => goToAssignStep(1)}>
-                      이전
-                    </button>
-                    <button className="primary-button" type="button" onClick={() => goToAssignStep(3)}>
-                      다음: 반·배정일
-                    </button>
-                  </div>
-                </div>
-              ) : null}
-
-              {assignStep === 3 ? (
-                <>
-                  <p className="assign-step-copy">
-                    달력에서 배정할 요일을 클릭하세요. 학생은 그날 하는 것이 원칙이고, 그 주
-                    일요일까지 제출할 수 있습니다.
-                  </p>
-                  <div className="assign-summary">
-                    <strong>
-                      {form.bookName} / Level {form.level} / {form.passageTitle || "본문제목 없음"}
-                    </strong>
-                    <span>
-                      본문 {form.passage.trim().length}자 · 준비 구간 {formPrepSegments.length}개
-                    </span>
-                  </div>
-                  <div className="assign-passage-mini">
-                    <div>
-                      <strong>본문</strong>
-                      <p>
-                        {form.passage.trim()
-                          ? `${form.passage.trim().slice(0, 140)}${form.passage.trim().length > 140 ? "…" : ""}`
-                          : "본문이 없습니다."}
-                      </p>
-                    </div>
-                    <button type="button" className="ghost-button" onClick={() => goToAssignStep(2)}>
-                      본문 편집으로
-                    </button>
-                  </div>
                   <label>
                     반
                     <select
@@ -2438,46 +2363,51 @@ export default function Home() {
                       <p className="empty compact-empty">이 반에 아직 배정된 숙제가 없습니다.</p>
                     )}
                   </div>
+                  <div className="button-row">
+                    <button className="primary-button" type="button" onClick={() => goToAssignStep(2)}>
+                      다음: 날짜 선택
+                    </button>
+                  </div>
+                </>
+              ) : null}
+
+              {assignStep === 2 ? (
+                <>
+                  <p className="assign-step-copy">
+                    배정 방식과 날짜를 고르세요. 학생은 그날 하는 것이 원칙이고, 그 주 일요일까지
+                    제출할 수 있습니다.
+                  </p>
+                  <div className="assign-summary">
+                    <strong>{form.className || "반 미선택"}</strong>
+                    <span>
+                      {form.targetType === "students"
+                        ? `개별 ${form.studentIds.length}명`
+                        : `반 전체 ${formClassStudents.length}명`}
+                    </span>
+                  </div>
                   <label>
                     배정 방식
                     <div className="mode-picker">
-                      {assignmentModeOptions.map((option) => {
-                        const splitDisabled =
-                          option.value === "split" && !isLongHomeworkPassage(form.passage);
-
-                        return (
-                          <button
-                            aria-disabled={splitDisabled}
-                            className={[
-                              form.mode === option.value ? "active" : "",
-                              splitDisabled ? "mode-option-disabled" : ""
-                            ]
-                              .filter(Boolean)
-                              .join(" ")}
-                            key={option.value}
-                            type="button"
-                            onClick={() => selectAssignmentMode(option.value)}
-                          >
-                            <strong>{option.label}</strong>
-                            <span>
-                              {splitDisabled
-                                ? "짧은 본문에는 사용할 수 없습니다"
-                                : option.helper}
-                            </span>
-                          </button>
-                        );
-                      })}
+                      {assignmentModeOptions.map((option) => (
+                        <button
+                          className={form.mode === option.value ? "active" : ""}
+                          key={option.value}
+                          type="button"
+                          onClick={() => selectAssignmentMode(option.value)}
+                        >
+                          <strong>{option.label}</strong>
+                          <span>{option.helper}</span>
+                        </button>
+                      ))}
                     </div>
                   </label>
                   <div className="assign-mode-summary">
                     <strong>{ASSIGNMENT_MODE_LABEL[form.mode]}</strong>
                     <span>
                       {form.mode === "single"
-                        ? isLongHomeworkPassage(form.passage)
-                          ? "하루만 선택하면 전체 본문 1회차로 배정됩니다. 긴 숙제는 구간 분할을 권장합니다."
-                          : "하루만 선택하면 전체 본문 1회차로 배정됩니다."
+                        ? "하루만 선택하면 전체 본문 1회차로 배정됩니다."
                         : form.mode === "split"
-                          ? "선택한 요일 수만큼 회차가 생기고, 아래에서 구간을 미세 조정합니다."
+                          ? "선택한 요일 수만큼 회차가 생깁니다. 긴 본문일 때 권장합니다."
                           : "선택한 각 요일에 전체 본문을 반복 제출합니다."}
                     </span>
                   </div>
@@ -2593,20 +2523,148 @@ export default function Home() {
                     )}
                   </div>
                   <div className="button-row">
-                    <button type="button" onClick={() => goToAssignStep(2)}>
+                    <button type="button" onClick={() => goToAssignStep(1)}>
                       이전
                     </button>
-                    <button className="primary-button" type="button" onClick={() => goToAssignStep(4)}>
-                      다음: 확인 배정
+                    <button className="primary-button" type="button" onClick={() => goToAssignStep(3)}>
+                      다음: 본문 입력
                     </button>
                   </div>
                 </>
               ) : null}
 
+              {assignStep === 3 ? (
+                <div className="assign-passage-step" id="assign-passage-step">
+                  <p className="assign-step-copy">
+                    책·레벨·본문을 입력하거나 템플릿을 불러오세요. 필요 없는 문장은 여기서 지운 뒤
+                    배정하세요.
+                  </p>
+                  <div className="assign-summary">
+                    <strong>{form.className || "반 미선택"}</strong>
+                    <span>
+                      {form.sessionDrafts.length
+                        ? `${ASSIGNMENT_MODE_LABEL[form.mode]} · ${form.sessionDrafts.length}회차 · ${formatSessionScheduleLabel(
+                            getDraftAssignedDate(form.sessionDrafts[0]),
+                            form.sessionDrafts[form.sessionDrafts.length - 1].dueDate
+                          )}`
+                        : "배정일 미선택"}
+                    </span>
+                  </div>
+                  <label>
+                    책이름
+                    <input
+                      value={form.bookName}
+                      onChange={(event) => setForm((current) => ({ ...current, bookName: event.target.value }))}
+                      placeholder="예: Reading Explorer"
+                    />
+                  </label>
+                  <label>
+                    Level
+                    <div className="level-picker">
+                      {[1, 2, 3, 4, 5, 6].map((level) => (
+                        <button
+                          className={form.level === level ? "active" : ""}
+                          key={level}
+                          type="button"
+                          onClick={() => setForm((current) => ({ ...current, level }))}
+                        >
+                          Level {level}
+                        </button>
+                      ))}
+                    </div>
+                  </label>
+                  <label>
+                    본문제목
+                    <input
+                      value={form.passageTitle}
+                      onChange={(event) =>
+                        setForm((current) => ({ ...current, passageTitle: event.target.value }))
+                      }
+                      placeholder="예: The Great White"
+                    />
+                  </label>
+                  <label>
+                    제출 안내
+                    <textarea
+                      value={form.instructions}
+                      onChange={(event) =>
+                        setForm((current) => ({ ...current, instructions: event.target.value }))
+                      }
+                      rows={3}
+                    />
+                  </label>
+                  <div className="assign-template-inline">
+                    <div className="assign-passage-panel-heading">
+                      <h3>템플릿에서 불러오기</h3>
+                      <span>선택하면 본문 편집칸으로 이동합니다.</span>
+                    </div>
+                    <div className="template-list compact-template-list">
+                      {filteredTemplates.length ? (
+                        filteredTemplates.slice(0, 8).map((template) => (
+                          <button
+                            className="template-card"
+                            key={template.id}
+                            type="button"
+                            onClick={() => loadTemplateIntoForm(template)}
+                          >
+                            <strong>{template.passageTitle}</strong>
+                            <span>
+                              {template.bookName} / Level {template.level}
+                            </span>
+                            <small>
+                              {template.passage.trim()
+                                ? `${template.passage.trim().slice(0, 80)}${
+                                    template.passage.trim().length > 80 ? "…" : ""
+                                  }`
+                                : "본문 없음"}
+                            </small>
+                          </button>
+                        ))
+                      ) : (
+                        <p className="empty compact-empty">
+                          저장된 템플릿이 없습니다. 아래에서 본문을 직접 적어 주세요.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <div className="assign-passage-panel">
+                    <div className="assign-passage-panel-heading">
+                      <h3>본문 편집</h3>
+                      <span>
+                        {form.passage.trim()
+                          ? isLongHomeworkPassage(form.passage)
+                            ? `긴 본문 · 예상 읽기 ${formatReadingMinutesLabel(estimateReadingDurationSec(form.passage))} · 듣기 구간 ${formPrepSegments.length}개`
+                            : `아래에서 문장을 삭제·수정할 수 있습니다 · 듣기 구간 ${formPrepSegments.length}개`
+                          : "본문이 비어 있습니다. 직접 입력해 주세요."}
+                      </span>
+                    </div>
+                    <textarea
+                      id="assign-passage-editor"
+                      className="assign-passage-editor"
+                      value={form.passage}
+                      onChange={(event) =>
+                        updateAssignmentForm({ passage: event.target.value }, { resetRanges: true })
+                      }
+                      placeholder="학생들이 녹음해야 할 영어 본문을 입력하세요."
+                      rows={16}
+                    />
+                  </div>
+                  <div className="button-row">
+                    <button type="button" onClick={() => goToAssignStep(2)}>
+                      이전
+                    </button>
+                    <button className="primary-button" type="button" onClick={() => goToAssignStep(4)}>
+                      다음: 확인·미리보기
+                    </button>
+                  </div>
+                </div>
+              ) : null}
 
               {assignStep === 4 ? (
                 <>
-                  <p className="assign-step-copy">아래 내용으로 반에 과제를 배정합니다. 템플릿도 함께 저장됩니다.</p>
+                  <p className="assign-step-copy">
+                    아래 내용으로 반에 과제를 배정합니다. 학생 화면으로 미리 확인할 수 있습니다.
+                  </p>
                   <div className="assign-confirm">
                     <div>
                       <span>본문</span>
@@ -2667,6 +2725,9 @@ export default function Home() {
                   <div className="button-row">
                     <button type="button" onClick={() => goToAssignStep(3)}>
                       이전
+                    </button>
+                    <button type="button" onClick={openStudentPreview}>
+                      학생 화면으로 확인
                     </button>
                     <button className="primary-button" disabled={isSaving} type="submit">
                       {isSaving ? "배정 중..." : "이 내용으로 배정하기"}
@@ -3296,7 +3357,7 @@ export default function Home() {
                   {selectedStudent?.name} · {selectedStudent?.className}
                 </strong>
               </div>
-              {students.length > 1 ? (
+              {students.length > 1 && !isStudentPreview && currentUser?.role !== "student" ? (
                 <label className="student-picker">
                   학생 선택
                   <select
@@ -3320,7 +3381,7 @@ export default function Home() {
               <div className="homework-calendar student-homework-calendar">
                 <p className="calendar-guidance">
                   배정된 요일에 하는 것이 원칙이며, 그 주 일요일까지 완료하면 됩니다. 같은 날 숙제가
-                  여러 개면 칸이 나뉘고, 색 블록을 누르면 해당 숙제로 이동합니다.
+                  여러 개면 칸이 나뉘고, 블록을 누르면 해당 숙제로 이동합니다.
                 </p>
                 <div className="calendar-header">
                   <button type="button" onClick={() => moveCalendarMonth(-1)}>
@@ -3339,11 +3400,12 @@ export default function Home() {
                   ))}
                   {calendarDays.map((day) => {
                     const isSplitDay = day.blocks.length > 1;
+                    const studentTone = toStudentCalendarTone(day.tone);
                     const dayClassName = [
                       "calendar-day",
                       day.sessionCount ? "has-homework" : "",
                       isSplitDay ? "split-homework" : "",
-                      !isSplitDay && day.tone !== "none" ? `tone-${toToneClassName(day.tone)}` : "",
+                      !isSplitDay && studentTone !== "none" ? `tone-${studentTone}` : "",
                       selectedCalendarDate === day.dateString ? "selected" : "",
                       todayDateString === day.dateString ? "today" : "",
                       day.isCurrentMonth ? "" : "muted"
@@ -3362,26 +3424,21 @@ export default function Home() {
                             {day.date.getDate()}
                           </button>
                           <div className="day-homework-blocks" data-count={day.blocks.length}>
-                            {day.blocks.map((block) => (
-                              <button
-                                className={`day-homework-block tone-${toToneClassName(block.tone)}`}
-                                key={block.sessionId}
-                                type="button"
-                                title={block.title}
-                                aria-label={`${block.title} ${
-                                  block.tone === "A+" || block.tone === "A" || block.tone === "B"
-                                    ? block.tone
-                                    : block.tone === "resubmit"
-                                      ? "재제출"
-                                      : "미제출"
-                                }`}
-                                onClick={() => openCalendarHomeworkBlock(day.dateString, block.item)}
-                              >
-                                {block.tone === "A+" || block.tone === "A" || block.tone === "B" ? (
-                                  <strong>{block.tone}</strong>
-                                ) : null}
-                              </button>
-                            ))}
+                            {day.blocks.map((block) => {
+                              const blockTone = toStudentCalendarTone(block.tone);
+                              return (
+                                <button
+                                  className={`day-homework-block tone-${blockTone}`}
+                                  key={block.sessionId}
+                                  type="button"
+                                  title={block.title}
+                                  aria-label={`${block.title} ${
+                                    blockTone === "none" ? "" : studentCalendarToneLabel[blockTone]
+                                  }`}
+                                  onClick={() => openCalendarHomeworkBlock(day.dateString, block.item)}
+                                />
+                              );
+                            })}
                           </div>
                           {day.sessionCount > MAX_CALENDAR_DAY_BLOCKS ? (
                             <small className="day-homework-more">+{day.sessionCount - MAX_CALENDAR_DAY_BLOCKS}</small>
@@ -3398,14 +3455,8 @@ export default function Home() {
                         onClick={() => selectCalendarDate(day.dateString)}
                       >
                         <span>{day.date.getDate()}</span>
-                        {day.tone === "A+" || day.tone === "A" || day.tone === "B" ? (
-                          <strong className="day-grade-label">{day.tone}</strong>
-                        ) : day.colorIndexes.length ? (
-                          <span className="color-dots" aria-hidden="true">
-                            {day.colorIndexes.map((colorIndex) => (
-                              <i className={`color-dot passage-color-${colorIndex}`} key={colorIndex} />
-                            ))}
-                          </span>
+                        {studentTone !== "none" ? (
+                          <small className="day-status-label">{studentCalendarToneLabel[studentTone]}</small>
                         ) : null}
                       </button>
                     );
@@ -3416,10 +3467,9 @@ export default function Home() {
                   <span>클리어 {homeworkSummary.cleared}</span>
                 </div>
                 <div className="grade-legend">
-                  <span className="tone-chip tone-pending">미제출</span>
-                  <span className="tone-chip tone-B">B</span>
-                  <span className="tone-chip tone-A">A</span>
-                  <span className="tone-chip tone-aplus">A+</span>
+                  <span className="tone-chip tone-todo">할 일</span>
+                  <span className="tone-chip tone-done">완료</span>
+                  <span className="tone-chip tone-resubmit">재제출</span>
                 </div>
                 {selectedCalendarDate ? (
                   <button className="calendar-clear" type="button" onClick={() => setSelectedCalendarDate("")}>
@@ -3436,23 +3486,23 @@ export default function Home() {
                       submissionItem.sessionId === session.id &&
                       submissionItem.studentId === selectedStudent?.id
                   );
-                  const status = getHomeworkStatus(submission);
                   const isMultiSession = assignment.sessions.length > 1;
+                  const listStatus =
+                    !submission
+                      ? { label: "미제출", className: "status-chip status-todo" }
+                      : submission.status === "resubmit"
+                        ? { label: "재제출", className: "status-chip status-resubmit" }
+                        : {
+                            label: submission.grade,
+                            className: getGradeClassName(submission.grade)
+                          };
                   return (
                     <button
-                      className={[
-                        "assignment-card",
-                        "student-homework-card",
-                        submission ? `grade-card-${submission.grade === "A+" ? "aplus" : submission.grade.toLowerCase()}` : "grade-card-pending"
-                      ].join(" ")}
+                      className="assignment-card student-homework-card"
                       key={session.id}
                       type="button"
                       onClick={() => openHomeworkRecord(item)}
                     >
-                      <span
-                        className={`passage-swatch ${getPassageColorClass(getAssignmentColorKey(assignment))}`}
-                        aria-hidden="true"
-                      />
                       <span className="assignment-card-main">
                         <span>
                           {assignment.passageTitle}
@@ -3463,11 +3513,7 @@ export default function Home() {
                         </small>
                         <small>{formatSessionScheduleLabel(assignedDate, session.dueDate)}</small>
                       </span>
-                      {submission ? (
-                        <strong className={getGradeClassName(submission.grade)}>{submission.grade}</strong>
-                      ) : (
-                        <span className={`status ${status}`}>{homeworkStatusLabel[status]}</span>
-                      )}
+                      <span className={listStatus.className}>{listStatus.label}</span>
                     </button>
                   );
                 })}
@@ -3500,14 +3546,14 @@ export default function Home() {
                       </p>
                     </div>
                     <div className="heading-status">
-                      {currentSubmission ? (
+                      {currentSubmission?.status === "resubmit" ? (
+                        <span className="status resubmit">재제출</span>
+                      ) : currentSubmission ? (
                         <strong className={getGradeClassName(currentSubmission.grade)}>
                           {currentSubmission.grade}
                         </strong>
                       ) : (
-                        <span className={`status ${getHomeworkStatus(currentSubmission)}`}>
-                          {homeworkStatusLabel[getHomeworkStatus(currentSubmission)]}
-                        </span>
+                        <span className="status pending">미제출</span>
                       )}
                       <span className="badge">
                         {formatSessionScheduleLabel(
@@ -3541,7 +3587,11 @@ export default function Home() {
                             {item.assignment.sessions.length > 1
                               ? ` ${item.session.index}회`
                               : ""}
-                            {submission ? ` · ${submission.grade}` : " · 미제출"}
+                            {submission
+                              ? submission.status === "resubmit"
+                                ? " · 재제출"
+                                : ` · ${submission.grade}`
+                              : " · 미제출"}
                           </button>
                         );
                       })}
@@ -3553,68 +3603,74 @@ export default function Home() {
                       <div className="passage-box student-passage-box">
                         <p>{selectedSessionPassage}</p>
                       </div>
-                      <div className="listening-tools">
-                        <div>
-                          <strong>먼저 듣고 따라 읽기</strong>
-                          <p>
-                            모든 구간을 끝까지 들으면 A+ 준비 표시가 됩니다. 기간 안에 다시
-                            녹음하면 등급을 올릴 수 있습니다.
-                          </p>
-                        </div>
-                        <div className="button-row">
-                          <button
-                            className="primary-button"
-                            type="button"
-                            onClick={() => playNativePronunciation()}
-                          >
-                            전체 원어민 발음으로 듣기
-                          </button>
-                          {isSpeaking ? (
-                            <button type="button" onClick={stopNativePronunciation}>
-                              듣기 중지
-                            </button>
-                          ) : null}
-                        </div>
-                      </div>
-                      <div className="prep-panel">
-                        <div className="prep-summary">
+                      <div className={`prep-panel compact ${prepSegmentsExpanded ? "expanded" : ""}`}>
+                        <div className="prep-compact-bar">
                           <div>
-                            <strong>구간 듣기 완료</strong>
+                            <strong>
+                              듣기 준비 {completedSegmentIds.length}/{prepSegments.length}
+                            </strong>
                             <span>
-                              {completedSegmentIds.length}/{prepSegments.length}
+                              {prepCompleted
+                                ? "A+ 준비 완료"
+                                : incompletePrepSegments.length
+                                  ? `남은 구간 ${incompletePrepSegments.length}개`
+                                  : "전체 듣기로도 A+ 준비 가능"}
                             </span>
                           </div>
-                          <span className={`grade-pill ${prepCompleted ? "grade-aplus" : "grade-a"}`}>
-                            {prepCompleted ? "A+ 준비 완료" : "듣기 없이 제출하면 A"}
-                          </span>
+                          <div className="button-row">
+                            <button
+                              className="primary-button"
+                              type="button"
+                              onClick={() =>
+                                isSpeaking && speakingSegmentId === "full"
+                                  ? stopNativePronunciation()
+                                  : playNativePronunciation()
+                              }
+                            >
+                              {isSpeaking && speakingSegmentId === "full" ? "듣기 중지" : "전체 듣기"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPrepSegmentsExpanded((current) => !current)}
+                            >
+                              {prepSegmentsExpanded ? "구간 접기" : "구간 보기"}
+                            </button>
+                          </div>
                         </div>
-                        <div className="prep-segments">
-                          {prepSegments.map((segment, index) => {
-                            const isCompleted = completedSegmentIds.includes(segment.id);
-                            const isActive = speakingSegmentId === segment.id;
+                        {visiblePrepSegments.length ? (
+                          <div className="prep-segments">
+                            {visiblePrepSegments.map((segment) => {
+                              const segmentIndex = prepSegments.findIndex(
+                                (entry) => entry.id === segment.id
+                              );
+                              const isCompleted = completedSegmentIds.includes(segment.id);
+                              const isActive = speakingSegmentId === segment.id;
 
-                            return (
-                              <button
-                                className={`prep-segment ${isCompleted ? "completed" : ""} ${
-                                  isActive ? "active" : ""
-                                }`}
-                                key={segment.id}
-                                type="button"
-                                onClick={() => playNativePronunciation(segment.text, segment.id)}
-                              >
-                                <span>{index + 1}번 구간 듣기</span>
-                                <p>{segment.text}</p>
-                                <small>
-                                  {isActive
-                                    ? "재생 중 - 다시 누르면 멈춤"
-                                    : isCompleted
-                                      ? "완료 - A+ 준비에 반영됨"
-                                      : "클릭해서 끝까지 듣기"}
-                                </small>
-                              </button>
-                            );
-                          })}
-                        </div>
+                              return (
+                                <button
+                                  className={`prep-segment ${isCompleted ? "completed" : ""} ${
+                                    isActive ? "active" : ""
+                                  }`}
+                                  key={segment.id}
+                                  type="button"
+                                  onClick={() => playNativePronunciation(segment.text, segment.id)}
+                                >
+                                  <span>{segmentIndex + 1}번 구간 듣기</span>
+                                  <p>{segment.text}</p>
+                                  <small>
+                                    {isActive
+                                      ? "재생 중 - 다시 누르면 멈춤"
+                                      : isCompleted
+                                        ? "완료"
+                                        : "클릭해서 끝까지 듣기"}
+                                  </small>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : prepSegments.length && prepCompleted && !prepSegmentsExpanded ? (
+                          <p className="helper-note">모든 구간 듣기를 마쳤습니다. 구간 보기로 다시 확인할 수 있어요.</p>
+                        ) : null}
                       </div>
                       <div className="instructions">
                         <strong>선생님 안내</strong>
@@ -3623,21 +3679,22 @@ export default function Home() {
 
                       {currentSubmission ? (
                         <div className={`feedback-box ${currentSubmission.status}`}>
-                          <strong>{homeworkStatusLabel[currentSubmission.status]}</strong>
+                          {currentSubmission.status === "resubmit" ? (
+                            <strong>재제출</strong>
+                          ) : (
+                            <strong className={getGradeClassName(currentSubmission.grade)}>
+                              등급 {currentSubmission.grade}
+                            </strong>
+                          )}
                           <p>
                             {currentSubmission.feedback ||
-                              "녹음이 제출되었습니다. 선생님이 검토하면 피드백이 표시됩니다."}
+                              (currentSubmission.status === "resubmit"
+                                ? "선생님 요청에 맞게 다시 녹음해 주세요."
+                                : "제출이 완료되었습니다.")}
                           </p>
                           {currentSubmission.score ? (
                             <span>점수 {currentSubmission.score}/100</span>
                           ) : null}
-                          <strong className={getGradeClassName(currentSubmission.grade)}>
-                            제출 등급 {currentSubmission.grade}
-                          </strong>
-                          <span>
-                            구간 듣기 {currentSubmission.completedPrepSegments ?? 0}/
-                            {currentSubmission.totalPrepSegments ?? 0}
-                          </span>
                           <audio controls src={currentSubmission.audioUrl} />
                           {canImproveCurrentSubmission ? (
                             <p className="improve-hint">
@@ -3713,15 +3770,13 @@ export default function Home() {
                               </button>
                             </div>
                             <p className="helper-text">
-                              5분 전후 긴 녹음도 가능합니다. 모든 구간 듣기 후 충분히 녹음하면 A+,
-                              듣기 없이 정상 녹음하면 A, 녹음이 지나치게 짧으면 B입니다. 기간 안에
-                              다시 제출하면 등급이 갱신됩니다.
+                              A+: 전체/구간 듣기 후 충분히 녹음 · A: 듣기 없이 정상 녹음 · B: 녹음이
+                              너무 짧음
                             </p>
                           </>
                         ) : (
                           <p className="helper-text">
-                            제출 기간이 끝나 더 이상 녹음을 바꿀 수 없습니다. 달력에서 등급을
-                            확인하세요.
+                            제출 기간이 끝나 더 이상 녹음을 바꿀 수 없습니다.
                           </p>
                         )}
                         <button
