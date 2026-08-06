@@ -413,6 +413,8 @@ export default function Home() {
   const [assignSuccessTitle, setAssignSuccessTitle] = useState("");
   const [splitPromptOpen, setSplitPromptOpen] = useState(false);
   const [isStudentPreview, setIsStudentPreview] = useState(false);
+  const [previewReturnStep, setPreviewReturnStep] = useState<AssignStep | null>(null);
+  const [previewPickerAssignment, setPreviewPickerAssignment] = useState<Assignment | null>(null);
   const [prepSegmentsExpanded, setPrepSegmentsExpanded] = useState(false);
   const [statusClassFilter, setStatusClassFilter] = useState("all");
   const [form, setForm] = useState<AssignmentForm>(() => getInitialAssignmentForm());
@@ -555,7 +557,9 @@ export default function Home() {
   );
 
   const canRecordCurrentSession = Boolean(
-    selectedSession && (!currentSubmission || isSessionWithinDeadline(selectedSession.dueDate))
+    !isStudentPreview &&
+      selectedSession &&
+      (!currentSubmission || isSessionWithinDeadline(selectedSession.dueDate))
   );
 
   const formPrepSegments = useMemo<PrepSegment[]>(
@@ -1026,6 +1030,10 @@ export default function Home() {
   };
 
   const startRecording = async () => {
+    if (isStudentPreview) {
+      setNotice("선생님 미리보기에서는 녹음할 수 없습니다.");
+      return;
+    }
     if (!navigator.mediaDevices?.getUserMedia) {
       setNotice("이 브라우저는 녹음을 지원하지 않습니다. 최신 Chrome, Edge, Safari를 사용해 주세요.");
       return;
@@ -1259,6 +1267,10 @@ export default function Home() {
   };
 
   const submitRecording = async () => {
+    if (isStudentPreview) {
+      setNotice("선생님 미리보기에서는 제출할 수 없습니다.");
+      return;
+    }
     if (!selectedAssignment || !selectedSession || !selectedStudent || !audioBlob) {
       setNotice("제출할 녹음이 없습니다. 먼저 녹음하거나 파일을 선택해 주세요.");
       return;
@@ -1361,6 +1373,11 @@ export default function Home() {
   };
 
   const handleUploadFallback = (event: ChangeEvent<HTMLInputElement>) => {
+    if (isStudentPreview) {
+      setNotice("선생님 미리보기에서는 파일을 제출할 수 없습니다.");
+      event.target.value = "";
+      return;
+    }
     const file = event.target.files?.[0];
     if (!file) {
       return;
@@ -1750,6 +1767,47 @@ export default function Home() {
     setAssignStep(step);
   };
 
+  const openStudentPreviewFor = (
+    studentId: string,
+    options: {
+      assignmentId?: string;
+      openRecord?: boolean;
+      returnStep?: AssignStep;
+    } = {}
+  ) => {
+    const previewStudent = students.find((student) => student.id === studentId && student.active);
+    if (!previewStudent) {
+      setNotice("미리볼 학생이 없습니다. 반과 학생을 확인해 주세요.");
+      return;
+    }
+
+    const targetAssignment =
+      (options.assignmentId
+        ? assignments.find((assignment) => assignment.id === options.assignmentId)
+        : undefined) ??
+      assignments.find(
+        (assignment) =>
+          isStudentAssignmentTarget(assignment, previewStudent) &&
+          (!options.assignmentId || assignment.id === options.assignmentId)
+      );
+    const targetSession = targetAssignment?.sessions[0];
+
+    setPreviewPickerAssignment(null);
+    setSelectedStudentId(previewStudent.id);
+    setSelectedAssignmentId(targetAssignment?.id ?? "");
+    setSelectedSessionId(targetSession?.id ?? "");
+    setSelectedCalendarDate(targetSession ? getSessionAssignedDate(targetSession) : "");
+    setPrepSegmentsExpanded(false);
+    resetRecording();
+    setStudentView(options.openRecord && targetSession ? "record" : "calendar");
+    setPreviewReturnStep(options.returnStep ?? 1);
+    setIsStudentPreview(true);
+    setActiveRole("student");
+    setNotice(
+      `선생님 미리보기 · ${previewStudent.name} 화면입니다. 녹음/제출은 할 수 없습니다.`
+    );
+  };
+
   const openStudentPreview = () => {
     const previewStudent =
       form.targetType === "students" && form.studentIds.length
@@ -1762,19 +1820,43 @@ export default function Home() {
       return;
     }
 
-    setSelectedStudentId(previewStudent.id);
-    setSelectedCalendarDate("");
-    setStudentView("calendar");
-    setIsStudentPreview(true);
-    setActiveRole("student");
-    setNotice(`학생 화면 미리보기입니다. (${previewStudent.name}) “선생님 화면으로”로 돌아올 수 있어요.`);
+    openStudentPreviewFor(previewStudent.id, { returnStep: 4 });
+  };
+
+  const openAssignedHomeworkPreview = (assignment: Assignment) => {
+    const targetStudents = assignment.studentIds?.length
+      ? students.filter(
+          (student) => student.active && assignment.studentIds?.includes(student.id)
+        )
+      : students.filter(
+          (student) => student.active && student.className === assignment.className
+        );
+
+    if (!targetStudents.length) {
+      setNotice("이 숙제를 미리볼 학생이 없습니다.");
+      return;
+    }
+
+    if (targetStudents.length === 1) {
+      openStudentPreviewFor(targetStudents[0].id, {
+        assignmentId: assignment.id,
+        openRecord: true,
+        returnStep: 1
+      });
+      return;
+    }
+
+    setPreviewPickerAssignment(assignment);
   };
 
   const exitStudentPreview = () => {
+    const returnStep = previewReturnStep ?? 1;
     setIsStudentPreview(false);
+    setPreviewPickerAssignment(null);
+    setPreviewReturnStep(null);
     setActiveRole("teacher");
     setTeacherCategory("content");
-    setAssignStep(4);
+    setAssignStep(returnStep);
     setStudentView("calendar");
     setNotice("선생님 화면으로 돌아왔습니다.");
     window.requestAnimationFrame(() => {
@@ -1976,7 +2058,11 @@ export default function Home() {
 
       {isStudentPreview ? (
         <div className="student-preview-banner">
-          <span>학생 화면 미리보기 중입니다. 배정 내용이 학생에게 어떻게 보이는지 확인하세요.</span>
+          <span>
+            선생님 미리보기
+            {selectedStudent ? ` · ${selectedStudent.name}` : ""} · 달력/본문/듣기는 확인 가능 ·{" "}
+            <strong>녹음·제출 불가</strong>
+          </span>
           <button className="primary-button" type="button" onClick={exitStudentPreview}>
             선생님 화면으로
           </button>
@@ -2323,6 +2409,18 @@ export default function Home() {
                           const firstSession = assignment.sessions[0];
                           const lastSession = assignment.sessions[assignment.sessions.length - 1];
                           const colorClass = getPassageColorClass(getAssignmentColorKey(assignment));
+                          const previewStudents = assignment.studentIds?.length
+                            ? students.filter(
+                                (student) =>
+                                  student.active && assignment.studentIds?.includes(student.id)
+                              )
+                            : [];
+                          const previewLabel =
+                            previewStudents.length === 1
+                              ? `${previewStudents[0].name} 화면`
+                              : previewStudents.length > 1
+                                ? "학생 선택해 보기"
+                                : "학생 화면으로";
 
                           return (
                             <div className="existing-homework-item" key={assignment.id}>
@@ -2335,6 +2433,7 @@ export default function Home() {
                                   {assignment.studentIds?.length
                                     ? ` · 개인 배정 ${assignment.studentIds.length}명`
                                     : ""}
+                                  {previewStudents.length === 1 ? ` · ${previewStudents[0].name}` : ""}
                                 </small>
                                 {firstSession && lastSession ? (
                                   <small>
@@ -2347,14 +2446,23 @@ export default function Home() {
                                   </small>
                                 ) : null}
                               </div>
-                              <button
-                                className="assignment-delete-button"
-                                disabled={isSaving}
-                                type="button"
-                                onClick={() => deleteAssignmentForClass(assignment)}
-                              >
-                                삭제
-                              </button>
+                              <div className="existing-homework-actions">
+                                <button
+                                  className="ghost-button homework-preview-button"
+                                  type="button"
+                                  onClick={() => openAssignedHomeworkPreview(assignment)}
+                                >
+                                  {previewLabel}
+                                </button>
+                                <button
+                                  className="assignment-delete-button"
+                                  disabled={isSaving}
+                                  type="button"
+                                  onClick={() => deleteAssignmentForClass(assignment)}
+                                >
+                                  삭제
+                                </button>
+                              </div>
                             </div>
                           );
                         })}
@@ -3726,7 +3834,12 @@ export default function Home() {
                                   : "녹음 준비"}
                           </h3>
                         </div>
-                        {canRecordCurrentSession ? (
+                        {isStudentPreview ? (
+                          <p className="helper-text preview-recorder-note">
+                            선생님 미리보기입니다. 본문·듣기·화면 흐름은 확인할 수 있지만 녹음과
+                            제출은 할 수 없습니다.
+                          </p>
+                        ) : canRecordCurrentSession ? (
                           <>
                             <div className="button-row">
                               {recordingState === "recording" ? (
@@ -3801,6 +3914,61 @@ export default function Home() {
             </article>
           )}
         </section>
+      ) : null}
+
+      {previewPickerAssignment ? (
+        <div
+          className="confirm-modal-backdrop"
+          role="presentation"
+          onClick={() => setPreviewPickerAssignment(null)}
+        >
+          <div
+            aria-labelledby="preview-picker-title"
+            aria-modal="true"
+            className="confirm-modal"
+            role="dialog"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <h2 id="preview-picker-title">어느 학생 화면으로 볼까요?</h2>
+            <p>
+              “{previewPickerAssignment.passageTitle}” 숙제를 학생 화면으로 확인합니다. 녹음·제출은
+              되지 않습니다.
+            </p>
+            <div className="preview-student-picker-list">
+              {(previewPickerAssignment.studentIds?.length
+                ? students.filter(
+                    (student) =>
+                      student.active && previewPickerAssignment.studentIds?.includes(student.id)
+                  )
+                : students.filter(
+                    (student) =>
+                      student.active && student.className === previewPickerAssignment.className
+                  )
+              ).map((student) => (
+                <button
+                  className="preview-student-picker-item"
+                  key={student.id}
+                  type="button"
+                  onClick={() =>
+                    openStudentPreviewFor(student.id, {
+                      assignmentId: previewPickerAssignment.id,
+                      openRecord: true,
+                      returnStep: 1
+                    })
+                  }
+                >
+                  <strong>{student.name}</strong>
+                  <span>{student.className}</span>
+                </button>
+              ))}
+            </div>
+            <div className="button-row confirm-modal-actions">
+              <button type="button" onClick={() => setPreviewPickerAssignment(null)}>
+                취소
+              </button>
+            </div>
+          </div>
+        </div>
       ) : null}
 
       {splitPromptOpen ? (
