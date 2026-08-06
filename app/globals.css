@@ -120,6 +120,52 @@ audio {
   letter-spacing: -0.05em;
 }
 
+.student-hero-compact {
+  align-items: baseline;
+  align-self: end;
+  background: linear-gradient(135deg, #f8fafc, #eef2ff);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  display: inline-flex;
+  gap: 10px;
+  min-height: 0;
+  padding: 14px 18px;
+}
+
+.student-hero-compact span {
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 800;
+}
+
+.student-hero-compact strong {
+  color: var(--foreground);
+  font-size: 28px;
+  letter-spacing: -0.04em;
+}
+
+.student-preview-banner {
+  align-items: center;
+  background: #172033;
+  border-radius: 16px;
+  color: #fff;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  justify-content: space-between;
+  padding: 14px 18px;
+  position: sticky;
+  top: 12px;
+  z-index: 40;
+}
+
+.student-preview-banner span {
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.5;
+}
+
 .eyebrow {
   color: var(--brand);
   font-size: 12px;
@@ -440,8 +486,14 @@ audio {
   line-height: 1;
 }
 
-.day-homework-block.tone-pending {
+.day-homework-block.tone-pending,
+.day-homework-block.tone-todo {
   background: #94a3b8;
+  color: #fff;
+}
+
+.day-homework-block.tone-done {
+  background: #64748b;
   color: #fff;
 }
 
@@ -464,7 +516,15 @@ audio {
 }
 
 .day-homework-block.tone-resubmit {
-  background: #ff3d00;
+  background: #e11d48;
+  color: #fff;
+}
+
+.student-calendar-grid .day-homework-block.tone-B,
+.student-calendar-grid .day-homework-block.tone-A,
+.student-calendar-grid .day-homework-block.tone-aplus {
+  background: #64748b;
+  box-shadow: none;
   color: #fff;
 }
 
@@ -492,11 +552,21 @@ audio {
   opacity: 0.55;
 }
 
-.calendar-day.tone-pending {
-  background: #94a3b8;
-  border-color: #64748b;
+.calendar-day.tone-pending,
+.calendar-day.tone-todo,
+.calendar-day.has-homework.tone-todo {
+  background: #e2e8f0;
+  border-color: #94a3b8;
   box-shadow: none;
-  color: #fff;
+  color: #334155;
+}
+
+.calendar-day.tone-done,
+.calendar-day.has-homework.tone-done {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  box-shadow: none;
+  color: #475569;
 }
 
 .calendar-day.tone-B,
@@ -525,16 +595,22 @@ audio {
 
 .calendar-day.tone-resubmit,
 .calendar-day.has-homework.tone-resubmit {
-  background: #ff3d00;
-  border-color: #ff6e40;
-  box-shadow: 0 0 0 2px rgba(255, 61, 0, 0.4), 0 0 18px rgba(255, 61, 0, 0.5);
-  color: #fff;
+  background: #ffe4e6;
+  border-color: #fb7185;
+  box-shadow: none;
+  color: #9f1239;
 }
 
-.day-grade-label {
-  font-size: 12px;
+.day-grade-label,
+.day-status-label {
+  font-size: 11px;
   font-weight: 900;
   letter-spacing: -0.02em;
+}
+
+.day-status-label {
+  color: inherit;
+  opacity: 0.9;
 }
 
 .grade-legend {
@@ -550,9 +626,21 @@ audio {
   padding: 6px 10px;
 }
 
-.tone-chip.tone-pending {
-  background: #94a3b8;
-  color: #fff;
+.tone-chip.tone-pending,
+.tone-chip.tone-todo {
+  background: #e2e8f0;
+  color: #334155;
+}
+
+.tone-chip.tone-done {
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  color: #475569;
+}
+
+.tone-chip.tone-resubmit {
+  background: #ffe4e6;
+  color: #9f1239;
 }
 
 .tone-chip.tone-B {
@@ -579,6 +667,9 @@ audio {
 }
 
 .student-homework-card {
+  background: #fff;
+  border: 1px solid var(--line);
+  box-shadow: none;
   min-height: 84px;
   padding: 16px;
 }
@@ -589,6 +680,28 @@ audio {
 
 .student-homework-card .assignment-card-main small {
   font-size: 13px;
+}
+
+.student-homework-card .status-chip,
+.student-homework-card .grade-pill {
+  flex-shrink: 0;
+}
+
+.status-chip {
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 900;
+  padding: 6px 10px;
+}
+
+.status-chip.status-todo {
+  background: #e2e8f0;
+  color: #334155;
+}
+
+.status-chip.status-resubmit {
+  background: #ffe4e6;
+  color: #9f1239;
 }
 
 .grade-card-pending {
@@ -2002,6 +2115,30 @@ textarea:focus {
   padding: 18px;
 }
 
+.prep-panel.compact {
+  gap: 12px;
+  padding: 14px 16px;
+}
+
+.prep-compact-bar {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  justify-content: space-between;
+}
+
+.prep-compact-bar strong,
+.prep-compact-bar span {
+  display: block;
+}
+
+.prep-compact-bar span {
+  color: var(--muted);
+  font-size: 13px;
+  margin-top: 4px;
+}
+
 .prep-summary {
   align-items: center;
   display: flex;
@@ -2218,9 +2355,22 @@ textarea:focus {
     flex-direction: column;
   }
 
-  .prep-summary {
+  .prep-summary,
+  .prep-compact-bar {
     align-items: stretch;
     flex-direction: column;
+  }
+
+  .student-hero-compact {
+    align-self: stretch;
+    justify-content: space-between;
+    width: 100%;
+  }
+
+  .student-preview-banner {
+    align-items: stretch;
+    flex-direction: column;
+    top: 8px;
   }
 }
 
