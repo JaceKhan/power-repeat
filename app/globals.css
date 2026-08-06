@@ -2224,6 +2224,63 @@ textarea:focus {
   }
 }
 
+.confirm-modal-backdrop {
+  align-items: center;
+  background: rgba(15, 23, 42, 0.45);
+  display: flex;
+  inset: 0;
+  justify-content: center;
+  padding: 24px;
+  position: fixed;
+  z-index: 80;
+}
+
+.confirm-modal {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  box-shadow: var(--shadow);
+  display: grid;
+  gap: 12px;
+  max-width: 420px;
+  padding: 28px 24px;
+  width: min(100%, 420px);
+}
+
+.confirm-modal h2 {
+  font-size: 1.35rem;
+  letter-spacing: -0.03em;
+  margin: 0;
+}
+
+.confirm-modal p {
+  color: var(--muted);
+  line-height: 1.55;
+  margin: 0;
+}
+
+.confirm-modal-meta {
+  background: var(--brand-soft);
+  border-radius: 10px;
+  color: var(--brand-dark) !important;
+  font-size: 0.92rem;
+  font-weight: 600;
+  padding: 10px 12px;
+}
+
+.confirm-modal-actions {
+  justify-content: flex-end;
+  margin-top: 8px;
+}
+
+.mode-picker .mode-option-disabled {
+  opacity: 0.55;
+}
+
+.mode-picker .mode-option-disabled strong {
+  color: var(--muted);
+}
+
 @media (max-width: 560px) {
   .app-shell {
     padding: 28px 14px 48px;
@@ -2257,5 +2314,17 @@ textarea:focus {
   .student-grade-row .status {
     grid-column: 1 / -1;
     justify-self: start;
+  }
+
+  .confirm-modal {
+    padding: 24px 20px;
+  }
+
+  .confirm-modal-actions {
+    width: 100%;
+  }
+
+  .confirm-modal-actions button {
+    width: 100%;
   }
 }

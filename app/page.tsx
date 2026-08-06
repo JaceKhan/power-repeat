@@ -60,12 +60,34 @@ const getDefaultDueDate = () => {
 const SPEECH_RATE = 0.88;
 const MIN_SESSION_COUNT = 1;
 const MAX_SESSION_COUNT = 5;
+/** Adult reading estimate; students often need longer for the same passage. */
+const READING_WORDS_PER_MINUTE = 135;
+/** ~2.5 min estimated ≈ 3–4 min student recording — offer/allow split only above this. */
+const LONG_HOMEWORK_READING_SEC = 150;
 const assignmentModeOptions: Array<{ value: AssignmentMode; label: string; helper: string }> = [
   { value: "single", label: "통 배정", helper: "한 번에 전체 본문" },
-  { value: "split", label: "구간 분할", helper: "여러 날짜에 나눠 제출" },
+  { value: "split", label: "구간 분할", helper: "긴 본문만 · 여러 날짜에 나눠 제출" },
   { value: "repeat", label: "통 반복", helper: "전체 본문을 여러 번 반복" }
 ];
 const calendarWeekdayLabels = ["월", "화", "수", "목", "금", "토", "일"];
+
+const estimateReadingDurationSec = (passage: string) => {
+  const words = passage.trim().split(/\s+/).filter(Boolean).length;
+  return Math.max(Math.round((words / READING_WORDS_PER_MINUTE) * 60), 8);
+};
+
+const isLongHomeworkPassage = (passage: string) =>
+  estimateReadingDurationSec(passage) >= LONG_HOMEWORK_READING_SEC;
+
+const getSuggestedSplitSessionCount = (passage: string) => {
+  const seconds = estimateReadingDurationSec(passage);
+  return seconds >= 210 ? 3 : 2;
+};
+
+const formatReadingMinutesLabel = (seconds: number) => {
+  const minutes = Math.max(1, Math.round(seconds / 60));
+  return `약 ${minutes}분`;
+};
 
 const homeworkStatusLabel: Record<HomeworkStatusKey, string> = {
   pending: "미제출",
@@ -371,6 +393,7 @@ export default function Home() {
   const [isSaving, setIsSaving] = useState(false);
   const [assignStep, setAssignStep] = useState<AssignStep>(1);
   const [assignSuccessTitle, setAssignSuccessTitle] = useState("");
+  const [splitPromptOpen, setSplitPromptOpen] = useState(false);
   const [statusClassFilter, setStatusClassFilter] = useState("all");
   const [form, setForm] = useState<AssignmentForm>(() => getInitialAssignmentForm());
   const [classForm, setClassForm] = useState({
@@ -1325,8 +1348,16 @@ export default function Home() {
     changes: Partial<AssignmentForm>,
     options: { resetDates?: boolean; resetRanges?: boolean } = {}
   ) => {
+    const nextPassage = changes.passage === undefined ? form.passage : changes.passage;
+    const nextMode = changes.mode ?? form.mode;
+    const shouldForceSingle = nextMode === "split" && !isLongHomeworkPassage(nextPassage);
+
+    if (shouldForceSingle && form.mode === "split") {
+      setNotice("본문이 짧아져 통 배정으로 변경했습니다. 구간 분할은 긴 숙제만 사용할 수 있습니다.");
+    }
+
     setForm((current) => {
-      const nextForm: AssignmentForm = {
+      const mergedForm: AssignmentForm = {
         ...current,
         ...changes,
         sessionCount:
@@ -1334,13 +1365,20 @@ export default function Home() {
             ? current.sessionCount
             : clampSessionCount(changes.sessionCount)
       };
+      const forceSingle = mergedForm.mode === "split" && !isLongHomeworkPassage(mergedForm.passage);
+      const nextForm: AssignmentForm = forceSingle
+        ? { ...mergedForm, mode: "single", sessionCount: 1 }
+        : mergedForm;
 
       return {
         ...nextForm,
         sessionDrafts:
           current.sessionDrafts.length === 0 && !options.resetDates
             ? []
-            : buildDraftsForForm(nextForm, options)
+            : buildDraftsForForm(nextForm, {
+                ...options,
+                resetRanges: options.resetRanges || forceSingle
+              })
       };
     });
   };
@@ -1402,19 +1440,51 @@ export default function Home() {
     }));
   };
 
-  const changeAssignmentMode = (mode: AssignmentMode) => {
+  const changeAssignmentMode = (mode: AssignmentMode, options?: { sessionCount?: number }) => {
     setForm((current) => {
+      if (mode === "split" && !isLongHomeworkPassage(current.passage)) {
+        return current;
+      }
+
       const dates = getUniqueSortedDates(current.sessionDrafts.map(getDraftAssignedDate));
+      const fallbackCount = options?.sessionCount ?? current.sessionCount;
       const nextForm: AssignmentForm = {
         ...current,
         mode,
-        sessionCount: mode === "single" ? 1 : clampSessionCount(dates.length || current.sessionCount)
+        sessionCount: mode === "single" ? 1 : clampSessionCount(dates.length || fallbackCount)
       };
 
       return buildFormWithAssignedDates(nextForm, mode === "single" ? dates.slice(0, 1) : dates, {
         resetRanges: true
       });
     });
+  };
+
+  const selectAssignmentMode = (mode: AssignmentMode) => {
+    if (mode === "split" && !isLongHomeworkPassage(form.passage)) {
+      setNotice("구간 분할은 긴 숙제만 사용할 수 있습니다. 짧은 본문은 통 배정을 사용해 주세요.");
+      return;
+    }
+
+    changeAssignmentMode(mode);
+  };
+
+  const confirmSplitHomework = () => {
+    const suggestedCount = getSuggestedSplitSessionCount(form.passage);
+    changeAssignmentMode("split", { sessionCount: suggestedCount });
+    setSplitPromptOpen(false);
+    setAssignStep(3);
+    setNotice(
+      `구간 분할로 설정했습니다. 달력에서 배정일을 ${suggestedCount}개 고르면 ${suggestedCount}회차로 나눠집니다.`
+    );
+  };
+
+  const declineSplitHomework = () => {
+    if (form.mode === "split") {
+      changeAssignmentMode("single");
+    }
+    setSplitPromptOpen(false);
+    setAssignStep(3);
   };
 
   const selectTeacherCalendarDate = (dateString: string) => {
@@ -1514,9 +1584,18 @@ export default function Home() {
       return;
     }
 
+    const assignmentMode =
+      form.mode === "split" && !isLongHomeworkPassage(form.passage) ? "single" : form.mode;
+    if (assignmentMode !== form.mode) {
+      changeAssignmentMode("single");
+      setNotice("짧은 본문은 구간 분할할 수 없어 통 배정으로 변경했습니다. 다시 확인해 주세요.");
+      setAssignStep(3);
+      return;
+    }
+
     setIsSaving(true);
     try {
-      const sessionDrafts = buildDraftsForForm(form);
+      const sessionDrafts = buildDraftsForForm({ ...form, mode: assignmentMode });
       const lastDueDate = sessionDrafts[sessionDrafts.length - 1]?.dueDate ?? form.dueDate;
       const response = await fetch("/api/assignments", {
         method: "POST",
@@ -1526,7 +1605,7 @@ export default function Home() {
         body: JSON.stringify({
           ...form,
           studentIds: form.targetType === "students" ? form.studentIds : [],
-          mode: form.mode,
+          mode: assignmentMode,
           dueDate: lastDueDate,
           sessions: sessionDrafts
         })
@@ -1605,6 +1684,19 @@ export default function Home() {
       setNotice("2단계에서 학생이 읽을 본문을 입력하거나 편집해 주세요.");
       setAssignStep(2);
       return;
+    }
+    if (
+      step === 3 &&
+      assignStep <= 2 &&
+      isLongHomeworkPassage(form.passage) &&
+      form.mode !== "split"
+    ) {
+      setSplitPromptOpen(true);
+      return;
+    }
+    if (step >= 3 && form.mode === "split" && !isLongHomeworkPassage(form.passage)) {
+      changeAssignmentMode("single");
+      setNotice("짧은 본문은 통 배정으로 진행합니다. 구간 분할은 긴 숙제만 사용할 수 있습니다.");
     }
     if (step > 3 && form.targetType === "students" && !form.studentIds.length) {
       setNotice("3단계에서 개별 배정할 학생을 한 명 이상 선택해 주세요.");
@@ -2140,7 +2232,9 @@ export default function Home() {
                       {form.bookName} / Level {form.level} / {form.passageTitle || "본문제목 없음"}
                     </strong>
                     <span>
-                      {form.passage.trim().length}자 · 듣기 구간 {formPrepSegments.length}개
+                      {form.passage.trim().length}자 · 듣기 구간 {formPrepSegments.length}개 · 예상 읽기{" "}
+                      {formatReadingMinutesLabel(estimateReadingDurationSec(form.passage))}
+                      {isLongHomeworkPassage(form.passage) ? " · 긴 숙제" : ""}
                     </span>
                   </div>
                   <div className="assign-passage-panel">
@@ -2148,7 +2242,9 @@ export default function Home() {
                       <h3>본문 편집</h3>
                       <span>
                         {form.passage.trim()
-                          ? "아래에서 문장을 삭제·수정할 수 있습니다."
+                          ? isLongHomeworkPassage(form.passage)
+                            ? "긴 본문입니다. 다음 단계에서 구간 분할 여부를 확인할 수 있습니다."
+                            : "아래에서 문장을 삭제·수정할 수 있습니다."
                           : "본문이 비어 있습니다. 직접 입력해 주세요."}
                       </span>
                     </div>
@@ -2345,24 +2441,41 @@ export default function Home() {
                   <label>
                     배정 방식
                     <div className="mode-picker">
-                      {assignmentModeOptions.map((option) => (
-                        <button
-                          className={form.mode === option.value ? "active" : ""}
-                          key={option.value}
-                          type="button"
-                          onClick={() => changeAssignmentMode(option.value)}
-                        >
-                          <strong>{option.label}</strong>
-                          <span>{option.helper}</span>
-                        </button>
-                      ))}
+                      {assignmentModeOptions.map((option) => {
+                        const splitDisabled =
+                          option.value === "split" && !isLongHomeworkPassage(form.passage);
+
+                        return (
+                          <button
+                            aria-disabled={splitDisabled}
+                            className={[
+                              form.mode === option.value ? "active" : "",
+                              splitDisabled ? "mode-option-disabled" : ""
+                            ]
+                              .filter(Boolean)
+                              .join(" ")}
+                            key={option.value}
+                            type="button"
+                            onClick={() => selectAssignmentMode(option.value)}
+                          >
+                            <strong>{option.label}</strong>
+                            <span>
+                              {splitDisabled
+                                ? "짧은 본문에는 사용할 수 없습니다"
+                                : option.helper}
+                            </span>
+                          </button>
+                        );
+                      })}
                     </div>
                   </label>
                   <div className="assign-mode-summary">
                     <strong>{ASSIGNMENT_MODE_LABEL[form.mode]}</strong>
                     <span>
                       {form.mode === "single"
-                        ? "하루만 선택하면 전체 본문 1회차로 배정됩니다."
+                        ? isLongHomeworkPassage(form.passage)
+                          ? "하루만 선택하면 전체 본문 1회차로 배정됩니다. 긴 숙제는 구간 분할을 권장합니다."
+                          : "하루만 선택하면 전체 본문 1회차로 배정됩니다."
                         : form.mode === "split"
                           ? "선택한 요일 수만큼 회차가 생기고, 아래에서 구간을 미세 조정합니다."
                           : "선택한 각 요일에 전체 본문을 반복 제출합니다."}
@@ -3633,6 +3746,37 @@ export default function Home() {
             </article>
           )}
         </section>
+      ) : null}
+
+      {splitPromptOpen ? (
+        <div className="confirm-modal-backdrop" role="presentation" onClick={declineSplitHomework}>
+          <div
+            aria-describedby="split-prompt-copy"
+            aria-labelledby="split-prompt-title"
+            aria-modal="true"
+            className="confirm-modal"
+            role="dialog"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <h2 id="split-prompt-title">구간 분할하시겠습니까?</h2>
+            <p id="split-prompt-copy">
+              본문이 길어 학생 녹음이 약 3~4분 걸릴 수 있습니다. 핸드폰에서 튕김을 줄이려면 구간
+              분할을 권장합니다. 분할하시겠습니까?
+            </p>
+            <p className="confirm-modal-meta">
+              예상 읽기 {formatReadingMinutesLabel(estimateReadingDurationSec(form.passage))} · 권장{" "}
+              {getSuggestedSplitSessionCount(form.passage)}회차
+            </p>
+            <div className="button-row confirm-modal-actions">
+              <button type="button" onClick={declineSplitHomework}>
+                아니요, 통으로 배정
+              </button>
+              <button className="primary-button" type="button" onClick={confirmSplitHomework}>
+                네, 분할하기
+              </button>
+            </div>
+          </div>
+        </div>
       ) : null}
     </main>
   );
