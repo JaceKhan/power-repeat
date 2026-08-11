@@ -672,6 +672,7 @@ export default function Home() {
       let totalSlots = 0;
       let submittedSlots = 0;
       let resubmitSlots = 0;
+      let reviewWaitingSlots = 0;
 
       classAssignments.forEach((assignment) => {
         const assignedStudents = classStudents.filter((student) =>
@@ -690,6 +691,9 @@ export default function Home() {
               resubmitSlots += 1;
               return;
             }
+            if (submission.status === "submitted") {
+              reviewWaitingSlots += 1;
+            }
             submittedSlots += 1;
           });
         });
@@ -705,10 +709,35 @@ export default function Home() {
         totalSlots,
         submittedSlots,
         pendingSlots,
-        resubmitSlots
+        resubmitSlots,
+        reviewWaitingSlots
       };
     });
   }, [assignments, classes, students, submissions]);
+
+  const statusBoardSubmissions = useMemo(() => {
+    if (statusClassFilter === "all") {
+      return [];
+    }
+
+    const reviewStatusRank: Record<Submission["status"], number> = {
+      submitted: 0,
+      resubmit: 1,
+      reviewed: 2
+    };
+
+    return submissions
+      .filter((submission) => {
+        const assignment = assignments.find((item) => item.id === submission.assignmentId);
+        return assignment?.className === statusClassFilter;
+      })
+      .slice()
+      .sort(
+        (left, right) =>
+          reviewStatusRank[left.status] - reviewStatusRank[right.status] ||
+          right.submittedAt.localeCompare(left.submittedAt)
+      );
+  }, [assignments, statusClassFilter, submissions]);
 
   const draftColorClass = useMemo(
     () =>
@@ -1776,13 +1805,29 @@ export default function Home() {
     });
   };
 
-  const openStatusClassDetail = (className: string) => {
+  const openStatusClassDetail = (className: string, anchorId = "assignment-status") => {
     setStatusClassFilter(className);
     setSelectedAchievementClassName(className);
     setTeacherCategory("roster");
     window.requestAnimationFrame(() => {
-      document.getElementById("assignment-status")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      document.getElementById(anchorId)?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
+  };
+
+  const openSubmissionReview = (className?: string) => {
+    const nextClass =
+      typeof className === "string" && className.trim()
+        ? className.trim()
+        : statusClassFilter !== "all"
+          ? statusClassFilter
+          : "all";
+
+    if (nextClass === "all") {
+      openAssignmentStatus();
+      return;
+    }
+
+    openStatusClassDetail(nextClass, "submission-review");
   };
 
   const goToAssignStep = (step: AssignStep) => {
@@ -2310,7 +2355,15 @@ export default function Home() {
                     </a>
                     <a href="#class-achievements">반별 성취 현황</a>
                     <a href="#student-rankings">주간/월간 순위</a>
-                    <a href="#submission-review">녹음 제출 검토</a>
+                    <a
+                      href="#submission-review"
+                      onClick={(event) => {
+                        event.preventDefault();
+                        openSubmissionReview();
+                      }}
+                    >
+                      녹음 제출 검토
+                    </a>
                     <a href="#roster-manage">반/학생 등록</a>
                     <a href="#roster-list">반별 학생 목록</a>
                   </>
@@ -3277,8 +3330,8 @@ export default function Home() {
                 <h2>숙제 배정 현황</h2>
                 <p className="helper-note">
                   {statusClassFilter === "all"
-                    ? "반 블록을 누르면 그 반의 숙제 제출 현황과 학생 성취를 볼 수 있습니다."
-                    : `${statusClassFilter} 반의 숙제·학생 현황입니다.`}
+                    ? "반을 고르면 그 반의 숙제 배정 목록과 녹음 제출 검토가 나타납니다."
+                    : `${statusClassFilter} 반의 숙제 배정·제출 검토입니다.`}
                 </p>
               </div>
               {statusClassFilter === "all" ? (
@@ -3314,6 +3367,11 @@ export default function Home() {
                           제출 {summary.submittedSlots}
                           {summary.totalSlots ? `/${summary.totalSlots}` : ""}
                         </span>
+                        {summary.reviewWaitingSlots ? (
+                          <span className="tone-chip tone-review">
+                            검토 대기 {summary.reviewWaitingSlots}
+                          </span>
+                        ) : null}
                         {summary.resubmitSlots ? (
                           <span className="tone-chip tone-resubmit">재제출 {summary.resubmitSlots}</span>
                         ) : null}
@@ -3514,105 +3572,111 @@ export default function Home() {
                     ) : null}
                   </div>
                 </div>
+
+                <div className="status-detail-section" id="submission-review">
+                  <div className="status-detail-heading">
+                    <strong>녹음 제출 검토</strong>
+                    <span>{statusBoardSubmissions.length}건</span>
+                  </div>
+                  <p className="helper-note">
+                    이 반에서 제출된 녹음만 보여 줍니다. 검토 대기 항목이 위에 먼저 나옵니다.
+                  </p>
+                  <div className="review-list">
+                    {statusBoardSubmissions.length ? (
+                      statusBoardSubmissions.map((submission) => {
+                        const assignment = assignments.find(
+                          (item) => item.id === submission.assignmentId
+                        );
+                        const session = assignment?.sessions.find(
+                          (item) => item.id === submission.sessionId
+                        );
+                        return (
+                          <div className="review-card" key={submission.id}>
+                            <div className="review-meta">
+                              <div>
+                                <h3>{submission.studentName}</h3>
+                                <p>
+                                  {assignment
+                                    ? `${assignment.bookName} / Level ${assignment.level} / ${assignment.passageTitle}${
+                                        session ? ` / ${session.index}회차` : ""
+                                      }`
+                                    : "삭제된 과제"}
+                                </p>
+                              </div>
+                              <span className={`status ${submission.status}`}>
+                                {homeworkStatusLabel[submission.status]}
+                              </span>
+                              <strong className={getGradeClassName(submission.grade)}>
+                                {submission.grade}
+                              </strong>
+                            </div>
+                            <audio controls src={submission.audioUrl} />
+                            <div className="submission-details">
+                              <span>제출 {formatDateTime(submission.submittedAt)}</span>
+                              <span>길이 {formatDuration(submission.durationSec)}</span>
+                              <span>
+                                구간 듣기 {submission.completedPrepSegments ?? 0}/
+                                {submission.totalPrepSegments ?? 0}
+                              </span>
+                            </div>
+                            <div className="two-columns">
+                              <label>
+                                점수
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={100}
+                                  value={scoreDraft[submission.id] ?? submission.score ?? ""}
+                                  onChange={(event) =>
+                                    setScoreDraft((current) => ({
+                                      ...current,
+                                      [submission.id]: Number(event.target.value)
+                                    }))
+                                  }
+                                  placeholder="100"
+                                />
+                              </label>
+                              <label>
+                                피드백
+                                <input
+                                  value={feedbackDraft[submission.id] ?? submission.feedback ?? ""}
+                                  onChange={(event) =>
+                                    setFeedbackDraft((current) => ({
+                                      ...current,
+                                      [submission.id]: event.target.value
+                                    }))
+                                  }
+                                  placeholder="발음, 속도, 억양 피드백"
+                                />
+                              </label>
+                            </div>
+                            <div className="button-row">
+                              <button
+                                disabled={isSaving}
+                                type="button"
+                                onClick={() => reviewSubmission(submission, "reviewed")}
+                              >
+                                피드백 저장
+                              </button>
+                              <button
+                                className="secondary-danger"
+                                disabled={isSaving}
+                                type="button"
+                                onClick={() => reviewSubmission(submission, "resubmit")}
+                              >
+                                재제출 요청
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })
+                    ) : (
+                      <p className="empty">이 반에서 아직 제출된 녹음이 없습니다.</p>
+                    )}
+                  </div>
+                </div>
               </div>
             )}
-          </article>
-
-          <article className="panel wide teacher-roster-panel teacher-roster-review" id="submission-review">
-            <div className="panel-heading">
-              <div>
-                <p className="eyebrow">Review</p>
-                <h2>녹음 제출 검토</h2>
-              </div>
-              <span className="badge">{submissions.length}개 제출</span>
-            </div>
-            <div className="review-list">
-              {submissions.length ? (
-                submissions.map((submission) => {
-                  const assignment = assignments.find((item) => item.id === submission.assignmentId);
-                  const session = assignment?.sessions.find((item) => item.id === submission.sessionId);
-                  return (
-                    <div className="review-card" key={submission.id}>
-                      <div className="review-meta">
-                        <div>
-                          <h3>{submission.studentName}</h3>
-                          <p>
-                            {assignment
-                              ? `${assignment.bookName} / Level ${assignment.level} / ${assignment.passageTitle}${
-                                  session ? ` / ${session.index}회차` : ""
-                                }`
-                              : "삭제된 과제"}
-                          </p>
-                        </div>
-                        <span className={`status ${submission.status}`}>
-                          {homeworkStatusLabel[submission.status]}
-                        </span>
-                        <strong className={getGradeClassName(submission.grade)}>{submission.grade}</strong>
-                      </div>
-                      <audio controls src={submission.audioUrl} />
-                      <div className="submission-details">
-                        <span>제출 {formatDateTime(submission.submittedAt)}</span>
-                        <span>길이 {formatDuration(submission.durationSec)}</span>
-                        <span>
-                          구간 듣기 {submission.completedPrepSegments ?? 0}/
-                          {submission.totalPrepSegments ?? 0}
-                        </span>
-                      </div>
-                      <div className="two-columns">
-                        <label>
-                          점수
-                          <input
-                            type="number"
-                            min={0}
-                            max={100}
-                            value={scoreDraft[submission.id] ?? submission.score ?? ""}
-                            onChange={(event) =>
-                              setScoreDraft((current) => ({
-                                ...current,
-                                [submission.id]: Number(event.target.value)
-                              }))
-                            }
-                            placeholder="100"
-                          />
-                        </label>
-                        <label>
-                          피드백
-                          <input
-                            value={feedbackDraft[submission.id] ?? submission.feedback ?? ""}
-                            onChange={(event) =>
-                              setFeedbackDraft((current) => ({
-                                ...current,
-                                [submission.id]: event.target.value
-                              }))
-                            }
-                            placeholder="발음, 속도, 억양 피드백"
-                          />
-                        </label>
-                      </div>
-                      <div className="button-row">
-                        <button
-                          disabled={isSaving}
-                          type="button"
-                          onClick={() => reviewSubmission(submission, "reviewed")}
-                        >
-                          피드백 저장
-                        </button>
-                        <button
-                          className="secondary-danger"
-                          disabled={isSaving}
-                          type="button"
-                          onClick={() => reviewSubmission(submission, "resubmit")}
-                        >
-                          재제출 요청
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })
-              ) : (
-                <p className="empty">아직 제출된 녹음이 없습니다. 학생 모드에서 녹음을 제출해 보세요.</p>
-              )}
-            </div>
           </article>
         </section>
         </>

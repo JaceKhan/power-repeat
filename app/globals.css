@@ -375,12 +375,8 @@ audio {
   order: 3;
 }
 
-.teacher-roster-review {
-  order: 4;
-}
-
 .teacher-roster-manage {
-  order: 5;
+  order: 4;
 }
 
 .student-grid {
@@ -641,6 +637,11 @@ audio {
 .tone-chip.tone-resubmit {
   background: #ffe4e6;
   color: #9f1239;
+}
+
+.tone-chip.tone-review {
+  background: #dbeafe;
+  color: #1d4ed8;
 }
 
 .tone-chip.tone-B {
