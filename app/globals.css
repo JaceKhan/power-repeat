@@ -1765,6 +1765,157 @@ textarea:focus {
   min-width: 160px;
 }
 
+.status-class-block-grid {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+}
+
+.status-class-block {
+  background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  color: inherit;
+  display: grid;
+  gap: 10px;
+  padding: 18px 16px;
+  text-align: left;
+  transition:
+    border-color 0.15s ease,
+    transform 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.status-class-block:hover {
+  border-color: rgba(37, 99, 235, 0.35);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.08);
+  transform: translateY(-1px);
+}
+
+.status-class-block strong {
+  font-size: 1.05rem;
+  letter-spacing: -0.02em;
+}
+
+.status-class-block > span {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.status-class-block-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.status-class-detail {
+  display: grid;
+  gap: 22px;
+}
+
+.status-detail-section {
+  display: grid;
+  gap: 12px;
+}
+
+.status-detail-heading {
+  align-items: baseline;
+  display: flex;
+  gap: 10px;
+  justify-content: space-between;
+}
+
+.status-detail-heading strong {
+  font-size: 1rem;
+}
+
+.status-detail-heading span {
+  color: var(--muted);
+  font-size: 0.9rem;
+  font-weight: 700;
+}
+
+.status-assignment-list .status-assignment-card {
+  align-items: center;
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+}
+
+.status-student-board {
+  display: grid;
+  gap: 10px;
+}
+
+.status-student-card {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+}
+
+.status-student-card-top {
+  align-items: center;
+  display: flex;
+  gap: 10px;
+  justify-content: space-between;
+}
+
+.status-student-name {
+  background: transparent;
+  border: 0;
+  color: var(--brand-dark);
+  font-size: 1rem;
+  font-weight: 800;
+  padding: 0;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+
+.status-student-card-metrics {
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 0.88rem;
+  font-weight: 700;
+  gap: 10px;
+}
+
+.status-student-sessions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.status-session-chip {
+  background: #f8fafc;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: inherit;
+  font-size: 0.8rem;
+  font-weight: 700;
+  padding: 6px 10px;
+}
+
+.status-session-chip.status-pending {
+  background: #f8fafc;
+}
+
+.status-session-chip.status-submitted,
+.status-session-chip.status-reviewed {
+  background: var(--success-soft);
+  border-color: rgba(21, 128, 61, 0.2);
+}
+
+.status-session-chip.status-resubmit {
+  background: var(--danger-soft);
+  border-color: rgba(220, 38, 38, 0.2);
+}
+
 .assign-mode-summary {
   align-items: center;
   background: #eff6ff;

@@ -414,6 +414,8 @@ export default function Home() {
   const [splitPromptOpen, setSplitPromptOpen] = useState(false);
   const [isStudentPreview, setIsStudentPreview] = useState(false);
   const [previewReturnStep, setPreviewReturnStep] = useState<AssignStep | null>(null);
+  const [previewReturnCategory, setPreviewReturnCategory] = useState<"content" | "roster">("content");
+  const [previewReturnAnchor, setPreviewReturnAnchor] = useState("assignment-create");
   const [previewPickerAssignment, setPreviewPickerAssignment] = useState<Assignment | null>(null);
   const [prepSegmentsExpanded, setPrepSegmentsExpanded] = useState(false);
   const [statusClassFilter, setStatusClassFilter] = useState("all");
@@ -663,6 +665,55 @@ export default function Home() {
       return rightDate.localeCompare(leftDate) || right.createdAt.localeCompare(left.createdAt);
     });
   }, [assignments, statusClassFilter]);
+
+  const statusBoardClassSummaries = useMemo(() => {
+    return classes.map((classGroup) => {
+      const classStudents = students.filter(
+        (student) => student.active && student.className === classGroup.name
+      );
+      const classAssignments = assignments.filter(
+        (assignment) => assignment.className === classGroup.name
+      );
+      let totalSlots = 0;
+      let submittedSlots = 0;
+      let resubmitSlots = 0;
+
+      classAssignments.forEach((assignment) => {
+        const assignedStudents = classStudents.filter((student) =>
+          isStudentAssignmentTarget(assignment, student)
+        );
+        assignedStudents.forEach((student) => {
+          assignment.sessions.forEach((session) => {
+            totalSlots += 1;
+            const submission = submissions.find(
+              (item) => item.sessionId === session.id && item.studentId === student.id
+            );
+            if (!submission) {
+              return;
+            }
+            if (submission.status === "resubmit") {
+              resubmitSlots += 1;
+              return;
+            }
+            submittedSlots += 1;
+          });
+        });
+      });
+
+      const pendingSlots = Math.max(totalSlots - submittedSlots - resubmitSlots, 0);
+
+      return {
+        id: classGroup.id,
+        name: classGroup.name,
+        studentCount: classStudents.length,
+        assignmentCount: classAssignments.length,
+        totalSlots,
+        submittedSlots,
+        pendingSlots,
+        resubmitSlots
+      };
+    });
+  }, [assignments, classes, students, submissions]);
 
   const draftColorClass = useMemo(
     () =>
@@ -1716,11 +1767,20 @@ export default function Home() {
 
   const openAssignmentStatus = (className?: string) => {
     const nextClass =
-      typeof className === "string" && className.trim() ? className.trim() : form.className || "all";
+      typeof className === "string" && className.trim() ? className.trim() : "all";
     setStatusClassFilter(nextClass);
     if (nextClass !== "all") {
       setSelectedAchievementClassName(nextClass);
     }
+    setTeacherCategory("roster");
+    window.requestAnimationFrame(() => {
+      document.getElementById("assignment-status")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  };
+
+  const openStatusClassDetail = (className: string) => {
+    setStatusClassFilter(className);
+    setSelectedAchievementClassName(className);
     setTeacherCategory("roster");
     window.requestAnimationFrame(() => {
       document.getElementById("assignment-status")?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -1773,6 +1833,8 @@ export default function Home() {
       assignmentId?: string;
       openRecord?: boolean;
       returnStep?: AssignStep;
+      returnCategory?: "content" | "roster";
+      returnAnchor?: string;
     } = {}
   ) => {
     const previewStudent = students.find((student) => student.id === studentId && student.active);
@@ -1801,6 +1863,8 @@ export default function Home() {
     resetRecording();
     setStudentView(options.openRecord && targetSession ? "record" : "calendar");
     setPreviewReturnStep(options.returnStep ?? 1);
+    setPreviewReturnCategory(options.returnCategory ?? "content");
+    setPreviewReturnAnchor(options.returnAnchor ?? "assignment-create");
     setIsStudentPreview(true);
     setActiveRole("student");
     setNotice(
@@ -1851,16 +1915,22 @@ export default function Home() {
 
   const exitStudentPreview = () => {
     const returnStep = previewReturnStep ?? 1;
+    const returnCategory = previewReturnCategory;
+    const returnAnchor = previewReturnAnchor;
     setIsStudentPreview(false);
     setPreviewPickerAssignment(null);
     setPreviewReturnStep(null);
+    setPreviewReturnCategory("content");
+    setPreviewReturnAnchor("assignment-create");
     setActiveRole("teacher");
-    setTeacherCategory("content");
-    setAssignStep(returnStep);
+    setTeacherCategory(returnCategory);
+    if (returnCategory === "content") {
+      setAssignStep(returnStep);
+    }
     setStudentView("calendar");
     setNotice("선생님 화면으로 돌아왔습니다.");
     window.requestAnimationFrame(() => {
-      document.getElementById("assignment-create")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      document.getElementById(returnAnchor)?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
   };
 
@@ -3200,152 +3270,246 @@ export default function Home() {
                 <p className="eyebrow">Homework</p>
                 <h2>숙제 배정 현황</h2>
                 <p className="helper-note">
-                  반을 선택하면 기 배정된 숙제와 학생별 제출 상태를 확인할 수 있습니다.
+                  {statusClassFilter === "all"
+                    ? "반 블록을 누르면 그 반의 숙제 제출 현황과 학생 성취를 볼 수 있습니다."
+                    : `${statusClassFilter} 반의 숙제·학생 현황입니다.`}
                 </p>
               </div>
-              <label className="status-class-filter">
-                반 선택
-                <select
-                  value={statusClassFilter}
-                  onChange={(event) => {
-                    const nextClass = event.target.value;
-                    setStatusClassFilter(nextClass);
-                    if (nextClass !== "all") {
-                      setSelectedAchievementClassName(nextClass);
-                    }
-                  }}
-                >
-                  <option value="all">전체 반</option>
-                  {classes.map((classGroup) => (
-                    <option key={classGroup.id} value={classGroup.name}>
-                      {classGroup.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-            <div className="assignment-list">
-              {statusBoardAssignments.length ? (
-                statusBoardAssignments.map((assignment) => {
-                const assignedStudents = students.filter((student) =>
-                  isStudentAssignmentTarget(assignment, student)
-                );
-                const firstSession = assignment.sessions[0];
-                const lastSession = assignment.sessions[assignment.sessions.length - 1];
-                const relatedSubmissions = submissions.filter(
-                  (submission) => submission.assignmentId === assignment.id
-                );
-                const submittedCount = relatedSubmissions.filter(
-                  (submission) => submission.status !== "resubmit"
-                ).length;
-                const totalSlots = assignedStudents.length * assignment.sessions.length;
-                return (
-                  <div className="assignment-card" key={assignment.id}>
-                    <div>
-                      <h3>
-                        <span
-                          className={`passage-swatch ${getPassageColorClass(getAssignmentColorKey(assignment))}`}
-                          aria-hidden="true"
-                        />
-                        {assignment.passageTitle}
-                      </h3>
-                      <p>
-                        {assignment.bookName} / Level {assignment.level} · {assignment.className}
-                      </p>
-                      <p>
-                        {ASSIGNMENT_MODE_LABEL[assignment.mode]} · {assignment.sessions.length}회차
-                        {assignment.studentIds?.length
-                          ? ` · 개인 배정 ${assignedStudents.length}명 (${assignedStudents
-                              .map((student) => student.name)
-                              .join(", ")})`
-                          : " · 반 전체"}
-                      </p>
-                      {firstSession && lastSession ? (
-                        <p>
-                          첫 배정 {formatAssignedDateLabel(getSessionAssignedDate(firstSession))} · 최종 ~
-                          {formatAssignedDateLabel(lastSession.dueDate)}까지
-                        </p>
-                      ) : null}
-                    </div>
-                    <div className="metrics">
-                      <span>최종 제출 {formatAssignedDateLabel(assignment.dueDate)}까지</span>
-                      <strong>
-                        {submittedCount}/{totalSlots}
-                      </strong>
-                    </div>
-                    <button
-                      className="assignment-delete-button"
-                      disabled={isSaving}
-                      type="button"
-                      onClick={() => deleteAssignmentForClass(assignment)}
-                    >
-                      과제 삭제
-                    </button>
-                    <div className="student-grade-list">
-                      {assignedStudents.map((student) => {
-                        const sessionStatuses = assignment.sessions.map((session) => {
-                          const submission = relatedSubmissions.find(
-                            (item) => item.studentId === student.id && item.sessionId === session.id
-                          );
-                          return {
-                            session,
-                            submission,
-                            status: getHomeworkStatus(submission)
-                          };
-                        });
-                        const clearedCount = sessionStatuses.filter(
-                          (item) => item.status === "submitted" || item.status === "reviewed"
-                        ).length;
-                        const latestSubmission = sessionStatuses
-                          .map((item) => item.submission)
-                          .filter((submission): submission is Submission => Boolean(submission))
-                          .sort((left, right) => right.submittedAt.localeCompare(left.submittedAt))[0];
-                        const aggregateStatus =
-                          clearedCount === assignment.sessions.length
-                            ? "reviewed"
-                            : sessionStatuses.some((item) => item.status === "resubmit")
-                              ? "resubmit"
-                              : sessionStatuses.some((item) => item.status === "submitted")
-                                ? "submitted"
-                                : "pending";
-                        const grade = latestSubmission?.grade ?? "F";
-
-                        return (
-                          <span className="student-grade-row" key={student.id}>
-                            <span className="student-grade-name">{student.name}</span>
-                            {assignment.sessions.length > 1 ? (
-                              <span className="session-status-list">
-                                <strong>
-                                  {clearedCount}/{assignment.sessions.length} 클리어
-                                </strong>
-                                {sessionStatuses.map((item) => (
-                                  <small className={`status ${item.status}`} key={item.session.id}>
-                                    {item.session.index}회 {formatAssignedDateLabel(getSessionAssignedDate(item.session))}{" "}
-                                    {homeworkStatusLabel[item.status]}
-                                  </small>
-                                ))}
-                              </span>
-                            ) : (
-                              <span className={`status ${aggregateStatus}`}>
-                                {homeworkStatusLabel[aggregateStatus]}
-                              </span>
-                            )}
-                            <strong className={getGradeClassName(grade)}>{grade}</strong>
-                          </span>
-                        );
-                      })}
-                    </div>
-                  </div>
-                );
-              })
+              {statusClassFilter === "all" ? (
+                <span className="badge">{classes.length}개 반</span>
               ) : (
-                <p className="empty">
-                  {statusClassFilter === "all"
-                    ? "아직 배정된 과제가 없습니다."
-                    : `${statusClassFilter}에 배정된 과제가 없습니다.`}
-                </p>
+                <button
+                  className="ghost-button"
+                  type="button"
+                  onClick={() => setStatusClassFilter("all")}
+                >
+                  ← 반 목록
+                </button>
               )}
             </div>
+
+            {statusClassFilter === "all" ? (
+              <div className="status-class-block-grid">
+                {statusBoardClassSummaries.length ? (
+                  statusBoardClassSummaries.map((summary) => (
+                    <button
+                      className="status-class-block"
+                      key={summary.id}
+                      type="button"
+                      onClick={() => openStatusClassDetail(summary.name)}
+                    >
+                      <strong>{summary.name}</strong>
+                      <span>
+                        학생 {summary.studentCount}명 · 숙제 {summary.assignmentCount}개
+                      </span>
+                      <div className="status-class-block-metrics">
+                        <span className="tone-chip tone-todo">미제출 {summary.pendingSlots}</span>
+                        <span className="tone-chip tone-done">
+                          제출 {summary.submittedSlots}
+                          {summary.totalSlots ? `/${summary.totalSlots}` : ""}
+                        </span>
+                        {summary.resubmitSlots ? (
+                          <span className="tone-chip tone-resubmit">재제출 {summary.resubmitSlots}</span>
+                        ) : null}
+                      </div>
+                    </button>
+                  ))
+                ) : (
+                  <p className="empty">등록된 반이 없습니다. 먼저 반을 만들어 주세요.</p>
+                )}
+              </div>
+            ) : (
+              <div className="status-class-detail">
+                <div className="status-detail-section">
+                  <div className="status-detail-heading">
+                    <strong>숙제 제출 현황</strong>
+                    <span>{statusBoardAssignments.length}개</span>
+                  </div>
+                  <div className="assignment-list status-assignment-list">
+                    {statusBoardAssignments.length ? (
+                      statusBoardAssignments.map((assignment) => {
+                        const assignedStudents = students.filter((student) =>
+                          isStudentAssignmentTarget(assignment, student)
+                        );
+                        const firstSession = assignment.sessions[0];
+                        const lastSession = assignment.sessions[assignment.sessions.length - 1];
+                        const relatedSubmissions = submissions.filter(
+                          (submission) => submission.assignmentId === assignment.id
+                        );
+                        const submittedCount = relatedSubmissions.filter(
+                          (submission) => submission.status !== "resubmit"
+                        ).length;
+                        const totalSlots = assignedStudents.length * assignment.sessions.length;
+
+                        return (
+                          <div className="assignment-card status-assignment-card" key={assignment.id}>
+                            <div>
+                              <h3>
+                                <span
+                                  className={`passage-swatch ${getPassageColorClass(getAssignmentColorKey(assignment))}`}
+                                  aria-hidden="true"
+                                />
+                                {assignment.passageTitle}
+                              </h3>
+                              <p>
+                                {assignment.bookName} / Level {assignment.level} ·{" "}
+                                {ASSIGNMENT_MODE_LABEL[assignment.mode]} · {assignment.sessions.length}회차
+                                {assignment.studentIds?.length
+                                  ? ` · 개인 배정 ${assignedStudents.length}명`
+                                  : " · 반 전체"}
+                              </p>
+                              {firstSession && lastSession ? (
+                                <p>
+                                  {assignment.sessions.length === 1
+                                    ? formatSessionScheduleLabel(
+                                        getSessionAssignedDate(firstSession),
+                                        firstSession.dueDate
+                                      )
+                                    : `첫 배정 ${formatAssignedDateLabel(getSessionAssignedDate(firstSession))} · 최종 ~${formatAssignedDateLabel(lastSession.dueDate)}까지`}
+                                </p>
+                              ) : null}
+                            </div>
+                            <div className="metrics">
+                              <span>제출</span>
+                              <strong>
+                                {submittedCount}/{totalSlots}
+                              </strong>
+                            </div>
+                            <button
+                              className="assignment-delete-button"
+                              disabled={isSaving}
+                              type="button"
+                              onClick={() => deleteAssignmentForClass(assignment)}
+                            >
+                              삭제
+                            </button>
+                          </div>
+                        );
+                      })
+                    ) : (
+                      <p className="empty">{statusClassFilter}에 배정된 과제가 없습니다.</p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="status-detail-section">
+                  <div className="status-detail-heading">
+                    <strong>학생별 성취·제출</strong>
+                    <span>
+                      {
+                        students.filter(
+                          (student) => student.active && student.className === statusClassFilter
+                        ).length
+                      }
+                      명
+                    </span>
+                  </div>
+                  <div className="status-student-board">
+                    {students
+                      .filter(
+                        (student) => student.active && student.className === statusClassFilter
+                      )
+                      .map((student) => {
+                        const studentAssignments = statusBoardAssignments.filter((assignment) =>
+                          isStudentAssignmentTarget(assignment, student)
+                        );
+                        const sessionRows = studentAssignments.flatMap((assignment) =>
+                          assignment.sessions.map((session) => {
+                            const submission = submissions.find(
+                              (item) =>
+                                item.sessionId === session.id && item.studentId === student.id
+                            );
+                            return {
+                              assignment,
+                              session,
+                              submission,
+                              status: getHomeworkStatus(submission)
+                            };
+                          })
+                        );
+                        const total = sessionRows.length;
+                        const done = sessionRows.filter(
+                          (row) => row.status === "submitted" || row.status === "reviewed"
+                        ).length;
+                        const resubmit = sessionRows.filter((row) => row.status === "resubmit").length;
+                        const pending = Math.max(total - done - resubmit, 0);
+                        const latestSubmission = sessionRows
+                          .map((row) => row.submission)
+                          .filter((submission): submission is Submission => Boolean(submission))
+                          .sort((left, right) => right.submittedAt.localeCompare(left.submittedAt))[0];
+                        const grade: Submission["grade"] | "F" | "-" = latestSubmission
+                          ? latestSubmission.grade
+                          : total
+                            ? "F"
+                            : "-";
+
+                        return (
+                          <div className="status-student-card" key={student.id}>
+                            <div className="status-student-card-top">
+                              <button
+                                className="status-student-name"
+                                type="button"
+                                onClick={() =>
+                                  openStudentPreviewFor(student.id, {
+                                    openRecord: false,
+                                    returnCategory: "roster",
+                                    returnAnchor: "assignment-status"
+                                  })
+                                }
+                              >
+                                {student.name}
+                              </button>
+                              {grade === "-" ? (
+                                <span className="status-chip status-todo">숙제 없음</span>
+                              ) : (
+                                <strong className={getGradeClassName(grade)}>{grade}</strong>
+                              )}
+                            </div>
+                            <div className="status-student-card-metrics">
+                              <span>완료 {done}/{total || 0}</span>
+                              <span>미제출 {pending}</span>
+                              {resubmit ? <span>재제출 {resubmit}</span> : null}
+                            </div>
+                            {sessionRows.length ? (
+                              <div className="status-student-sessions">
+                                {sessionRows.map((row) => (
+                                  <button
+                                    className={`status-session-chip status-${row.status}`}
+                                    key={`${row.assignment.id}-${row.session.id}`}
+                                    type="button"
+                                    onClick={() =>
+                                      openStudentPreviewFor(student.id, {
+                                        assignmentId: row.assignment.id,
+                                        openRecord: true,
+                                        returnCategory: "roster",
+                                        returnAnchor: "assignment-status"
+                                      })
+                                    }
+                                  >
+                                    {row.assignment.passageTitle}
+                                    {row.assignment.sessions.length > 1
+                                      ? ` ${row.session.index}회`
+                                      : ""}
+                                    {" · "}
+                                    {row.submission?.grade ?? homeworkStatusLabel[row.status]}
+                                  </button>
+                                ))}
+                              </div>
+                            ) : (
+                              <p className="helper-note">이 학생에게 배정된 숙제가 없습니다.</p>
+                            )}
+                          </div>
+                        );
+                      })}
+                    {!students.some(
+                      (student) => student.active && student.className === statusClassFilter
+                    ) ? (
+                      <p className="empty">이 반에 등록된 학생이 없습니다.</p>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+            )}
           </article>
 
           <article className="panel wide teacher-roster-panel teacher-roster-review" id="submission-review">
