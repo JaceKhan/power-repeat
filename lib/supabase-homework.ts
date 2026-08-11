@@ -18,6 +18,12 @@ import type {
   Student,
   Submission
 } from "@/lib/homework-data";
+import {
+  gradeFromSegmentProgress,
+  normalizeSegmentRecordings,
+  upsertSegmentRecordingList,
+  type SegmentRecording
+} from "@/lib/submission-grade";
 
 type CreateAssignmentInput = {
   title?: string;
@@ -42,6 +48,17 @@ type CreateSubmissionInput = {
   prepCompleted: boolean;
   completedPrepSegments: number;
   totalPrepSegments: number;
+  audio: File;
+};
+
+type UpsertSegmentSubmissionInput = {
+  assignmentId: string;
+  sessionId: string;
+  studentId: string;
+  segmentIndex: number;
+  segmentId: string;
+  durationSec: number;
+  totalSegments: number;
   audio: File;
 };
 
@@ -305,6 +322,19 @@ const mapSubmission = (
   const assignmentId = getString(row, "assignment_id");
   const fallbackSessionId =
     assignmentById?.get(assignmentId)?.sessions[0]?.id || `${assignmentId}-s1`;
+  const segmentRecordings = normalizeSegmentRecordings(row.segment_recordings);
+  const totalPrepSegments = getNumber(row, "total_prep_segments");
+  const completedPrepSegments =
+    segmentRecordings.length > 0
+      ? segmentRecordings.length
+      : getNumber(row, "completed_prep_segments");
+  const segmentGrade =
+    segmentRecordings.length > 0
+      ? gradeFromSegmentProgress(
+          segmentRecordings.length,
+          totalPrepSegments || segmentRecordings.length
+        )
+      : null;
 
   return {
     id: getString(row, "id"),
@@ -312,10 +342,11 @@ const mapSubmission = (
     sessionId: getOptionalString(row, "session_id") || fallbackSessionId,
     studentId: getString(row, "student_id"),
     studentName: studentById.get(getString(row, "student_id"))?.name ?? "Unknown Student",
-    grade: getString(row, "grade") as Submission["grade"],
+    grade: (segmentGrade ?? getString(row, "grade")) as Submission["grade"],
     prepCompleted: getBoolean(row, "prep_completed"),
-    completedPrepSegments: getNumber(row, "completed_prep_segments"),
-    totalPrepSegments: getNumber(row, "total_prep_segments"),
+    completedPrepSegments,
+    totalPrepSegments,
+    segmentRecordings: segmentRecordings.length ? segmentRecordings : undefined,
     audioUrl: `/api/audio/${getString(row, "audio_path")}`,
     audioFileName: getString(row, "audio_path"),
     audioContentType: getOptionalString(row, "audio_content_type") ?? "audio/webm",
@@ -566,19 +597,35 @@ export const deleteSupabaseAssignment = async (assignmentId: string) => {
   const supabase = getSupabaseAdmin();
   const { data: submissions, error: submissionsError } = await supabase
     .from("submissions")
-    .select("audio_path")
+    .select("audio_path, segment_recordings")
     .eq("assignment_id", assignmentId);
 
-  if (submissionsError) {
+  if (submissionsError && !isMissingColumnError(submissionsError)) {
     throw submissionsError;
   }
 
-  const audioPaths = (submissions ?? [])
-    .map((submission) => getOptionalString(asRow(submission), "audio_path"))
-    .filter((audioPath): audioPath is string => Boolean(audioPath));
+  let submissionRows: DbRow[] = (submissions ?? []).map((item) => asRow(item));
+  if (submissionsError && isMissingColumnError(submissionsError)) {
+    const fallback = await supabase
+      .from("submissions")
+      .select("audio_path")
+      .eq("assignment_id", assignmentId);
+    if (fallback.error) {
+      throw fallback.error;
+    }
+    submissionRows = (fallback.data ?? []).map((item) => asRow(item));
+  }
+
+  const audioPaths = submissionRows.flatMap((row) => {
+    const primary = getOptionalString(row, "audio_path");
+    const segments = normalizeSegmentRecordings(row.segment_recordings).map(
+      (item) => item.audioFileName
+    );
+    return [primary, ...segments].filter((audioPath): audioPath is string => Boolean(audioPath));
+  });
 
   if (audioPaths.length) {
-    await supabase.storage.from(RECORDINGS_BUCKET).remove(audioPaths);
+    await supabase.storage.from(RECORDINGS_BUCKET).remove([...new Set(audioPaths)]);
   }
 
   const { error: deleteSubmissionsError } = await supabase
@@ -744,8 +791,13 @@ export const createSupabaseSubmission = async (input: CreateSubmissionInput) => 
     previousSubmission = previousBySession.data ? asRow(previousBySession.data) : null;
   }
 
-  if (previousSubmission?.audio_path) {
-    await supabase.storage.from(RECORDINGS_BUCKET).remove([String(previousSubmission.audio_path)]);
+  const previousSegments = normalizeSegmentRecordings(previousSubmission?.segment_recordings);
+  const filesToRemove = [
+    previousSubmission?.audio_path ? String(previousSubmission.audio_path) : "",
+    ...previousSegments.map((item) => item.audioFileName)
+  ].filter(Boolean);
+  if (filesToRemove.length) {
+    await supabase.storage.from(RECORDINGS_BUCKET).remove(filesToRemove);
   }
 
   const extension = getAudioExtension(input.audio);
@@ -791,10 +843,199 @@ export const createSupabaseSubmission = async (input: CreateSubmissionInput) => 
     prep_completed: prepCompleted,
     completed_prep_segments: completedPrepSegments,
     total_prep_segments: totalPrepSegments,
+    segment_recordings: [],
     status: "submitted",
     submitted_at: new Date().toISOString(),
     feedback: null,
     score: null
+  };
+
+  const saveSubmission = async (payload: Record<string, unknown>) => {
+    if (previousSubmission?.id) {
+      return supabase.from("submissions").update(payload).eq("id", String(previousSubmission.id)).select().single();
+    }
+    return supabase.from("submissions").insert(payload).select().single();
+  };
+
+  const withSession = {
+    ...baseSubmissionPayload,
+    session_id: session.id
+  };
+  let saved = await saveSubmission(withSession);
+
+  if (saved.error && isMissingColumnError(saved.error)) {
+    const message = toError(saved.error).message.toLowerCase();
+    if (message.includes("segment_recordings")) {
+      const { segment_recordings: unusedSegments, ...withoutSegments } = withSession;
+      void unusedSegments;
+      saved = await saveSubmission(withoutSegments);
+      if (saved.error && isMissingColumnError(saved.error) && assignment.sessions.length > 1) {
+        throw new Error(
+          "회차별 제출을 쓰려면 Supabase submissions 테이블에 session_id 컬럼이 필요합니다. DEPLOYMENT.md의 SQL을 실행해 주세요."
+        );
+      }
+      if (saved.error && isMissingColumnError(saved.error)) {
+        const { session_id: unusedSession, ...legacyPayload } = withoutSegments;
+        void unusedSession;
+        saved = await saveSubmission(legacyPayload);
+      }
+    } else if (assignment.sessions.length > 1) {
+      throw new Error(
+        "회차별 제출을 쓰려면 Supabase submissions 테이블에 session_id 컬럼이 필요합니다. DEPLOYMENT.md의 SQL을 실행해 주세요."
+      );
+    } else {
+      const {
+        session_id: unusedSession,
+        segment_recordings: unusedSegments,
+        ...legacyPayload
+      } = withSession;
+      void unusedSession;
+      void unusedSegments;
+      saved = await saveSubmission(legacyPayload);
+    }
+  }
+
+  if (saved.error) {
+    throw toError(saved.error);
+  }
+
+  const studentData = asRow(studentRow);
+  const classGroup = mapClass(asRow(studentData.classes));
+  const student = mapStudent(studentData, new Map([[classGroup.id, classGroup]]));
+
+  return mapSubmission(asRow(saved.data), new Map([[student.id, student]]), new Map([[assignment.id, assignment]]));
+};
+
+export const upsertSupabaseSegmentSubmission = async (input: UpsertSegmentSubmissionInput) => {
+  const supabase = getSupabaseAdmin();
+  const assignmentId = assertText(input.assignmentId, "assignmentId");
+  const sessionId = assertText(input.sessionId, "sessionId");
+  const studentId = assertText(input.studentId, "studentId");
+  const segmentId = assertText(input.segmentId, "segmentId");
+
+  if (!input.audio || input.audio.size === 0) {
+    throw new Error("audio is required");
+  }
+
+  const segmentIndex = Math.max(Math.round(input.segmentIndex), 0);
+  const totalSegments = Math.max(Math.round(input.totalSegments), 1);
+  if (segmentIndex >= totalSegments) {
+    throw new Error("segmentIndex is out of range");
+  }
+
+  const [{ data: assignmentRow, error: assignmentError }, { data: studentRow, error: studentError }] =
+    await Promise.all([
+      supabase.from("assignments").select("*").eq("id", assignmentId).single(),
+      supabase.from("students").select("*, classes(*)").eq("id", studentId).eq("active", true).single()
+    ]);
+
+  if (assignmentError) throw toError(assignmentError);
+  if (studentError) throw toError(studentError);
+
+  if (studentRow.class_id !== assignmentRow.class_id) {
+    throw new Error("student is not assigned to this class");
+  }
+
+  const assignment = mapAssignment(asRow(assignmentRow), new Map(), new Map());
+  if (assignment.studentIds?.length && !assignment.studentIds.includes(studentId)) {
+    throw new Error("student is not assigned to this homework");
+  }
+
+  const session =
+    assignment.sessions.find((item) => item.id === sessionId) ||
+    (assignment.sessions.length === 1 ? assignment.sessions[0] : undefined);
+  if (!session) {
+    throw new Error(
+      `session not found (${sessionId}). 과제 회차 정보가 없거나 오래되었을 수 있습니다. 새로고침 후 다시 시도해 주세요.`
+    );
+  }
+
+  let previousSubmission: Record<string, unknown> | null = null;
+  const previousBySession = await supabase
+    .from("submissions")
+    .select("*")
+    .eq("session_id", sessionId)
+    .eq("student_id", studentId)
+    .maybeSingle();
+
+  if (previousBySession.error && !isMissingColumnError(previousBySession.error)) {
+    throw toError(previousBySession.error);
+  }
+
+  if (previousBySession.error && isMissingColumnError(previousBySession.error)) {
+    const previousByAssignment = await supabase
+      .from("submissions")
+      .select("*")
+      .eq("assignment_id", assignmentId)
+      .eq("student_id", studentId)
+      .maybeSingle();
+    if (previousByAssignment.error) {
+      throw toError(previousByAssignment.error);
+    }
+    previousSubmission = previousByAssignment.data ? asRow(previousByAssignment.data) : null;
+  } else {
+    previousSubmission = previousBySession.data ? asRow(previousBySession.data) : null;
+  }
+
+  const previousSegments = normalizeSegmentRecordings(previousSubmission?.segment_recordings);
+  const replaced = previousSegments.find(
+    (item) => item.segmentId === segmentId || item.segmentIndex === segmentIndex
+  );
+  if (replaced?.audioFileName) {
+    await supabase.storage.from(RECORDINGS_BUCKET).remove([replaced.audioFileName]);
+  }
+
+  const extension = getAudioExtension(input.audio);
+  const audioPath = `${randomUUID()}.${extension}`;
+  const audioBuffer = Buffer.from(await input.audio.arrayBuffer());
+  const contentType = (input.audio.type || "audio/webm").split(";")[0]?.trim() || "audio/webm";
+  const { error: uploadError } = await supabase.storage
+    .from(RECORDINGS_BUCKET)
+    .upload(audioPath, audioBuffer, {
+      contentType,
+      upsert: true
+    });
+
+  if (uploadError) {
+    throw toError(
+      uploadError,
+      "녹음 파일 업로드에 실패했습니다. Supabase recordings 버킷과 정책을 확인해 주세요."
+    );
+  }
+
+  const durationSec = Math.max(Math.round(input.durationSec), 1);
+  const now = new Date().toISOString();
+  const nextSegment: SegmentRecording = {
+    segmentIndex,
+    segmentId,
+    audioFileName: audioPath,
+    audioUrl: `/api/audio/${audioPath}`,
+    audioContentType: input.audio.type || "audio/webm",
+    durationSec,
+    submittedAt: now
+  };
+  const segmentRecordings = upsertSegmentRecordingList(previousSegments, nextSegment);
+  const grade = gradeFromSegmentProgress(segmentRecordings.length, totalSegments);
+  if (!grade) {
+    throw new Error("unable to grade segment submission");
+  }
+
+  const primary = segmentRecordings[segmentRecordings.length - 1] ?? nextSegment;
+  const baseSubmissionPayload = {
+    assignment_id: assignmentId,
+    student_id: studentId,
+    audio_path: primary.audioFileName,
+    audio_content_type: primary.audioContentType,
+    duration_sec: segmentRecordings.reduce((sum, item) => sum + item.durationSec, 0),
+    grade,
+    prep_completed: segmentRecordings.length >= totalSegments,
+    completed_prep_segments: segmentRecordings.length,
+    total_prep_segments: totalSegments,
+    segment_recordings: segmentRecordings,
+    status: "submitted",
+    submitted_at: now,
+    feedback: previousSubmission?.status === "resubmit" ? null : (previousSubmission?.feedback ?? null),
+    score: previousSubmission?.status === "resubmit" ? null : (previousSubmission?.score ?? null)
   };
 
   const saveSubmission = async (payload: Record<string, unknown>) => {
@@ -810,6 +1051,12 @@ export const createSupabaseSubmission = async (input: CreateSubmissionInput) => 
   });
 
   if (saved.error && isMissingColumnError(saved.error)) {
+    const message = toError(saved.error).message.toLowerCase();
+    if (message.includes("segment_recordings")) {
+      throw new Error(
+        "구간별 제출을 쓰려면 Supabase submissions 테이블에 segment_recordings 컬럼이 필요합니다. DEPLOYMENT.md의 SQL을 실행해 주세요."
+      );
+    }
     if (assignment.sessions.length > 1) {
       throw new Error(
         "회차별 제출을 쓰려면 Supabase submissions 테이블에 session_id 컬럼이 필요합니다. DEPLOYMENT.md의 SQL을 실행해 주세요."
@@ -862,14 +1109,45 @@ export const readSupabaseAudio = async (fileName: string) => {
     throw new Error("invalid file name");
   }
 
-  const { data: submission, error: submissionError } = await supabase
+  const primaryLookup = await supabase
     .from("submissions")
     .select("*")
     .eq("audio_path", safeFileName)
-    .single();
+    .maybeSingle();
 
-  if (submissionError) {
-    throw submissionError;
+  if (primaryLookup.error && !isMissingColumnError(primaryLookup.error)) {
+    throw primaryLookup.error;
+  }
+
+  let submissionRow = primaryLookup.data ? asRow(primaryLookup.data) : null;
+  let segmentMatch: SegmentRecording | undefined;
+
+  if (!submissionRow) {
+    const withSegments = await supabase
+      .from("submissions")
+      .select("*")
+      .not("segment_recordings", "is", null)
+      .limit(500);
+
+    if (withSegments.error && !isMissingColumnError(withSegments.error)) {
+      throw withSegments.error;
+    }
+
+    for (const row of withSegments.data ?? []) {
+      const mapped = asRow(row);
+      const match = normalizeSegmentRecordings(mapped.segment_recordings).find(
+        (item) => item.audioFileName === safeFileName
+      );
+      if (match) {
+        submissionRow = mapped;
+        segmentMatch = match;
+        break;
+      }
+    }
+  }
+
+  if (!submissionRow) {
+    throw new Error("audio not found");
   }
 
   const { data, error } = await supabase.storage.from(RECORDINGS_BUCKET).download(safeFileName);
@@ -879,9 +1157,12 @@ export const readSupabaseAudio = async (fileName: string) => {
 
   return {
     buffer: Buffer.from(await data.arrayBuffer()),
-    contentType: submission.audio_content_type || "audio/webm",
+    contentType:
+      segmentMatch?.audioContentType ||
+      getOptionalString(submissionRow, "audio_content_type") ||
+      "audio/webm",
     submission: {
-      studentId: submission.student_id
+      studentId: getString(submissionRow, "student_id")
     }
   };
 };

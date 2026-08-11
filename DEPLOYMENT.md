@@ -28,9 +28,15 @@ alter table submissions
 
 create index if not exists submissions_session_student_idx
   on submissions (session_id, student_id);
+
+-- 구간별 듣기→녹음→제출 (짧은 녹음 여러 개)
+alter table submissions
+  add column if not exists segment_recordings jsonb default '[]'::jsonb;
 ```
 
 학생 개인 배정(반에서 일부 학생만 선택)은 `sessions` JSON에 대상 학생을 함께 저장하므로 **추가 컬럼 없이도 동작**합니다.
+
+구간별 제출을 쓰려면 `segment_recordings` 컬럼이 필요합니다. 없으면 구간 제출 API가 마이그레이션 안내 오류를 반환합니다.
 
 선택적으로 `student_ids` 컬럼을 추가하면 전용 컬럼으로도 저장됩니다.
 
