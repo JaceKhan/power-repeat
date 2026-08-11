@@ -24,6 +24,14 @@ import {
 } from "@/lib/assignment-sessions";
 import { splitPassageIntoPrepSegments, type PrepSegment } from "@/lib/passage-segments";
 import { getAssignmentColorKey, getPassageColorClass, getPassageColorIndex } from "@/lib/passage-colors";
+import {
+  getAudioFileExtension,
+  getPreferredRecorderMimeType,
+  isAndroidBrowser,
+  pickEnglishVoice,
+  startSpeechKeepalive,
+  waitForSpeechVoices
+} from "@/lib/browser-media";
 
 type RecordingState = "idle" | "recording" | "ready";
 type AuthenticatedHomeworkState = HomeworkState & {
@@ -442,7 +450,9 @@ export default function Home() {
   const chunksRef = useRef<BlobPart[]>([]);
   const timerRef = useRef<number | null>(null);
   const speechTokenRef = useRef(0);
+  const speechKeepaliveRef = useRef<number | null>(null);
   const audioPreviewUrlRef = useRef("");
+  const recordedMimeTypeRef = useRef("audio/webm");
 
   const revokeAudioPreview = () => {
     if (audioPreviewUrlRef.current) {
@@ -1077,16 +1087,30 @@ export default function Home() {
     }
   }, [selectedAssignmentId, selectedSessionId, visibleSessions]);
 
-  useEffect(
-    () => () => {
-      window.speechSynthesis?.cancel();
+  useEffect(() => {
+    if (!("speechSynthesis" in window)) {
+      return;
+    }
+    // Warm voice list early; Android often returns [] until voiceschanged.
+    void waitForSpeechVoices();
+    const warmVoices = () => {
+      window.speechSynthesis.getVoices();
+    };
+    warmVoices();
+    window.speechSynthesis.addEventListener("voiceschanged", warmVoices);
+    return () => {
+      window.speechSynthesis.removeEventListener("voiceschanged", warmVoices);
+      if (speechKeepaliveRef.current) {
+        window.clearInterval(speechKeepaliveRef.current);
+        speechKeepaliveRef.current = null;
+      }
+      window.speechSynthesis.cancel();
       if (audioPreviewUrlRef.current) {
         URL.revokeObjectURL(audioPreviewUrlRef.current);
         audioPreviewUrlRef.current = "";
       }
-    },
-    []
-  );
+    };
+  }, []);
 
   const resetRecording = () => {
     setRecordingState("idle");
@@ -1095,6 +1119,7 @@ export default function Home() {
     setAudioBlob(null);
     stopNativePronunciation();
     chunksRef.current = [];
+    recordedMimeTypeRef.current = "audio/webm";
   };
 
   const stopTimer = () => {
@@ -1104,21 +1129,68 @@ export default function Home() {
     }
   };
 
+  const clearSpeechKeepalive = () => {
+    if (speechKeepaliveRef.current) {
+      window.clearInterval(speechKeepaliveRef.current);
+      speechKeepaliveRef.current = null;
+    }
+  };
+
+  const markPrepComplete = (sessionId: string, segmentId?: string) => {
+    if (segmentId) {
+      setCompletedPrepSegments((current) => {
+        const currentSegments = current[sessionId] ?? [];
+        if (currentSegments.includes(segmentId)) {
+          return current;
+        }
+
+        return {
+          ...current,
+          [sessionId]: [...currentSegments, segmentId]
+        };
+      });
+      return;
+    }
+
+    if (prepSegments.length) {
+      setCompletedPrepSegments((current) => ({
+        ...current,
+        [sessionId]: prepSegments.map((segment) => segment.id)
+      }));
+    }
+  };
+
   const startRecording = async () => {
     if (isStudentPreview) {
       setNotice("선생님 미리보기에서는 녹음할 수 없습니다.");
       return;
     }
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setNotice("이 브라우저는 녹음을 지원하지 않습니다. 최신 Chrome, Edge, Safari를 사용해 주세요.");
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setNotice("이 브라우저는 녹음을 지원하지 않습니다. Chrome 앱으로 열어 주세요.");
       return;
     }
 
     try {
-      resetRecording();
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const preferredTypes = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/aac"];
-      const mimeType = preferredTypes.find((type) => MediaRecorder.isTypeSupported(type));
+      // TTS can hold the audio focus on Galaxy/Chrome and break mic capture.
+      if (recorderRef.current) {
+        stopRecording();
+      }
+      stopNativePronunciation();
+      setRecordingState("idle");
+      setRecordingSec(0);
+      revokeAudioPreview();
+      setAudioBlob(null);
+      chunksRef.current = [];
+      recordedMimeTypeRef.current = "audio/webm";
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          channelCount: 1
+        }
+      });
+      const mimeType = getPreferredRecorderMimeType();
       const recorderOptions: MediaRecorderOptions = {
         audioBitsPerSecond: SPEECH_AUDIO_BITS_PER_SECOND
       };
@@ -1129,20 +1201,36 @@ export default function Home() {
       try {
         recorder = new MediaRecorder(stream, recorderOptions);
       } catch {
-        recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+        try {
+          recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+        } catch {
+          recorder = new MediaRecorder(stream);
+        }
       }
       const resolvedType = recorder.mimeType || mimeType || "audio/webm";
+      recordedMimeTypeRef.current = resolvedType;
 
       chunksRef.current = [];
       recorder.ondataavailable = (event) => {
-        if (event.data.size > 0) {
+        if (event.data && event.data.size > 0) {
           chunksRef.current.push(event.data);
         }
+      };
+      recorder.onerror = () => {
+        stopTimer();
+        stream.getTracks().forEach((track) => track.stop());
+        setRecordingState("idle");
+        setNotice("녹음 중 오류가 났습니다. Chrome 앱에서 다시 시도해 주세요.");
       };
       recorder.onstop = () => {
         stopTimer();
         stream.getTracks().forEach((track) => track.stop());
-        const blob = new Blob(chunksRef.current, { type: resolvedType });
+        const typedChunk = chunksRef.current.find(
+          (part): part is Blob => part instanceof Blob && Boolean(part.type)
+        );
+        const chunkType = typedChunk?.type || resolvedType;
+        const blob = new Blob(chunksRef.current, { type: chunkType || resolvedType });
+        recordedMimeTypeRef.current = blob.type || resolvedType;
         if (!blob.size) {
           setRecordingState("idle");
           setNotice("녹음 데이터가 비어 있습니다. 마이크 권한을 확인한 뒤 다시 녹음해 주세요.");
@@ -1159,7 +1247,12 @@ export default function Home() {
       };
 
       recorderRef.current = recorder;
-      recorder.start(1000);
+      // timeslice can yield empty/corrupt final blobs on some Galaxy devices.
+      if (isAndroidBrowser()) {
+        recorder.start();
+      } else {
+        recorder.start(1000);
+      }
       setRecordingState("recording");
       timerRef.current = window.setInterval(() => {
         setRecordingSec((seconds) => seconds + 1);
@@ -1172,8 +1265,24 @@ export default function Home() {
   };
 
   const stopRecording = () => {
-    recorderRef.current?.stop();
+    const recorder = recorderRef.current;
     recorderRef.current = null;
+    if (!recorder) {
+      return;
+    }
+    if (recorder.state === "recording" || recorder.state === "paused") {
+      try {
+        recorder.requestData();
+      } catch {
+        // Some Android builds throw if no timeslice was used; stop() still finalizes.
+      }
+      try {
+        recorder.stop();
+      } catch {
+        setRecordingState("idle");
+        setNotice("녹음을 끝내지 못했습니다. 다시 녹음해 주세요.");
+      }
+    }
   };
 
   const playNativePronunciation = (text?: string, segmentId?: string) => {
@@ -1182,7 +1291,7 @@ export default function Home() {
     }
 
     if (!("speechSynthesis" in window) || !("SpeechSynthesisUtterance" in window)) {
-      setNotice("이 브라우저는 본문 듣기를 지원하지 않습니다. 최신 Chrome, Edge, Safari를 사용해 주세요.");
+      setNotice("이 브라우저는 본문 듣기를 지원하지 않습니다. Chrome 앱으로 열어 주세요.");
       return;
     }
 
@@ -1192,69 +1301,120 @@ export default function Home() {
       return;
     }
 
+    const speechText = (text ?? selectedSessionPassage).trim();
+    if (!speechText) {
+      setNotice("들을 본문이 없습니다.");
+      return;
+    }
+
     const speechToken = speechTokenRef.current + 1;
     speechTokenRef.current = speechToken;
-    window.speechSynthesis.cancel();
-
-    const speechText = text ?? selectedSessionPassage;
-    const utterance = new SpeechSynthesisUtterance(speechText);
-    const voices = window.speechSynthesis.getVoices();
-    const preferredVoice =
-      voices.find((voice) => voice.lang === "en-US" && /google|samantha|zira|natural/i.test(voice.name)) ??
-      voices.find((voice) => voice.lang === "en-US") ??
-      voices.find((voice) => voice.lang.startsWith("en"));
-
-    utterance.lang = "en-US";
-    utterance.rate = SPEECH_RATE;
-    utterance.pitch = 1;
-    if (preferredVoice) {
-      utterance.voice = preferredVoice;
+    const synth = window.speechSynthesis;
+    const sessionId = selectedSession.id;
+    clearSpeechKeepalive();
+    try {
+      synth.cancel();
+      synth.resume();
+    } catch {
+      // ignore
     }
-    utterance.onend = () => {
+
+    const speakNow = (voices: SpeechSynthesisVoice[]) => {
       if (speechTokenRef.current !== speechToken) {
         return;
       }
 
-      setIsSpeaking(false);
-      setSpeakingSegmentId(null);
+      const utterance = new SpeechSynthesisUtterance(speechText);
+      const preferredVoice = pickEnglishVoice(voices);
+      utterance.lang = preferredVoice?.lang || "en-US";
+      utterance.rate = SPEECH_RATE;
+      utterance.pitch = 1;
+      utterance.volume = 1;
+      if (preferredVoice) {
+        utterance.voice = preferredVoice;
+      }
 
-      if (segmentId) {
-        setCompletedPrepSegments((current) => {
-          const currentSegments = current[selectedSession.id] ?? [];
-          if (currentSegments.includes(segmentId)) {
-            return current;
+      utterance.onstart = () => {
+        if (speechTokenRef.current !== speechToken) {
+          return;
+        }
+        clearSpeechKeepalive();
+        speechKeepaliveRef.current = startSpeechKeepalive(synth);
+      };
+      utterance.onend = () => {
+        if (speechTokenRef.current !== speechToken) {
+          return;
+        }
+        clearSpeechKeepalive();
+        setIsSpeaking(false);
+        setSpeakingSegmentId(null);
+        markPrepComplete(sessionId, segmentId);
+      };
+      utterance.onerror = (event) => {
+        if (speechTokenRef.current !== speechToken) {
+          return;
+        }
+        clearSpeechKeepalive();
+        setIsSpeaking(false);
+        setSpeakingSegmentId(null);
+        const errorType = "error" in event ? String(event.error) : "";
+        if (errorType === "interrupted" || errorType === "canceled") {
+          return;
+        }
+        setNotice(
+          "본문 듣기 재생에 실패했습니다. 미디어 볼륨을 확인하고 Chrome 앱에서 다시 눌러 주세요."
+        );
+      };
+
+      try {
+        synth.resume();
+      } catch {
+        // ignore
+      }
+      synth.speak(utterance);
+
+      // Galaxy/Chrome sometimes drops the first speak after cancel(); retry once.
+      window.setTimeout(() => {
+        if (speechTokenRef.current !== speechToken) {
+          return;
+        }
+        if (!synth.speaking && !synth.pending) {
+          try {
+            synth.resume();
+            synth.speak(utterance);
+          } catch {
+            // ignore
           }
-
-          return {
-            ...current,
-            [selectedSession.id]: [...currentSegments, segmentId]
-          };
-        });
-      } else if (prepSegments.length) {
-        setCompletedPrepSegments((current) => ({
-          ...current,
-          [selectedSession.id]: prepSegments.map((segment) => segment.id)
-        }));
-      }
-    };
-    utterance.onerror = () => {
-      if (speechTokenRef.current !== speechToken) {
-        return;
-      }
-
-      setIsSpeaking(false);
-      setSpeakingSegmentId(null);
-      setNotice("본문 듣기 재생에 실패했습니다. 브라우저 음성 설정을 확인해 주세요.");
+        }
+      }, 80);
     };
 
     setIsSpeaking(true);
     setSpeakingSegmentId(nextSpeakingSegmentId);
-    window.speechSynthesis.speak(utterance);
+
+    // Must speak inside the user-gesture turn; do not await voice loading first.
+    const immediateVoices = synth.getVoices();
+    speakNow(immediateVoices);
+    if (!immediateVoices.length) {
+      void waitForSpeechVoices(1200).then((loadedVoices) => {
+        if (speechTokenRef.current !== speechToken || !loadedVoices.length) {
+          return;
+        }
+        if (!synth.speaking && !synth.pending) {
+          speakNow(loadedVoices);
+        }
+      });
+    }
   };
 
   const stopNativePronunciation = () => {
     speechTokenRef.current += 1;
-    window.speechSynthesis?.cancel();
+    clearSpeechKeepalive();
+    try {
+      window.speechSynthesis?.cancel();
+    } catch {
+      // ignore
+    }
     setIsSpeaking(false);
     setSpeakingSegmentId(null);
   };
@@ -1373,20 +1533,19 @@ export default function Home() {
 
     setIsSaving(true);
     try {
-      const normalizedType = (audioBlob.type || "audio/webm").split(";")[0]?.trim() || "audio/webm";
-      const extension =
-        normalizedType === "audio/mp4" || normalizedType === "audio/aac" || normalizedType === "audio/x-m4a"
-          ? "m4a"
-          : normalizedType === "audio/mpeg"
-            ? "mp3"
-            : normalizedType === "audio/wav"
-              ? "wav"
-              : normalizedType === "audio/ogg"
-                ? "ogg"
-                : "webm";
-      const audioFile = new File([audioBlob], `reading-${selectedSession.id}.${extension}`, {
-        type: normalizedType
-      });
+      const normalizedType =
+        (audioBlob.type || recordedMimeTypeRef.current || "audio/webm").split(";")[0]?.trim() ||
+        "audio/webm";
+      const extension = getAudioFileExtension(normalizedType);
+      const fileName = `reading-${selectedSession.id}.${extension}`;
+      let audioPart: Blob = audioBlob;
+      try {
+        if (typeof File !== "undefined") {
+          audioPart = new File([audioBlob], fileName, { type: normalizedType });
+        }
+      } catch {
+        audioPart = audioBlob;
+      }
 
       const formData = new FormData();
       formData.append("assignmentId", selectedAssignment.id);
@@ -1395,7 +1554,7 @@ export default function Home() {
       formData.append("prepCompleted", String(prepCompleted));
       formData.append("completedPrepSegments", String(completedSegmentIds.length));
       formData.append("totalPrepSegments", String(prepSegments.length));
-      formData.append("audio", audioFile);
+      formData.append("audio", audioPart, fileName);
 
       const response = await fetch("/api/submissions", {
         method: "POST",
