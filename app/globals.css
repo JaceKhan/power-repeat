@@ -2682,3 +2682,69 @@ textarea:focus {
     width: 100%;
   }
 }
+
+.external-browser-gate {
+  background:
+    linear-gradient(180deg, rgba(37, 99, 235, 0.08), transparent 10rem),
+    var(--panel);
+  border: 1px solid #bfdbfe;
+  display: grid;
+  gap: 14px;
+  margin-bottom: 20px;
+  padding: 22px 20px;
+}
+
+.external-browser-gate h2 {
+  font-size: clamp(22px, 5vw, 30px);
+  letter-spacing: -0.03em;
+  line-height: 1.25;
+  margin: 0;
+}
+
+.external-browser-gate p {
+  color: var(--foreground);
+  line-height: 1.55;
+  margin: 0;
+}
+
+.external-browser-steps {
+  background: #f8fafc;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 14px 14px 14px 34px;
+}
+
+.external-browser-steps li {
+  line-height: 1.45;
+}
+
+.external-browser-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+}
+
+.mobile-browser-tip {
+  background: var(--warning-soft);
+  border-radius: 12px;
+  color: #92400e;
+  margin-top: 10px;
+  padding: 10px 12px;
+}
+
+.mobile-capability-warning {
+  display: grid;
+  gap: 12px;
+}
+
+.mobile-capability-warning p {
+  background: var(--danger-soft);
+  border-radius: 12px;
+  color: #991b1b;
+  margin: 0;
+  padding: 12px;
+}
