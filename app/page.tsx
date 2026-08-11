@@ -428,6 +428,7 @@ export default function Home() {
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [speakingSegmentId, setSpeakingSegmentId] = useState<string | null>(null);
   const [completedPrepSegments, setCompletedPrepSegments] = useState<Record<string, string[]>>({});
+  const [activeSegmentIndex, setActiveSegmentIndex] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
   const [assignStep, setAssignStep] = useState<AssignStep>(1);
@@ -574,18 +575,51 @@ export default function Home() {
     return completedPrepSegments[selectedSession.id] ?? [];
   }, [completedPrepSegments, selectedSession]);
 
-  const prepCompleted =
-    prepSegments.length > 0 && completedSegmentIds.length >= prepSegments.length;
-  const remainingPrepCount = prepSegments.length - completedSegmentIds.length;
+  const submittedSegmentRecordings = currentSubmission?.segmentRecordings ?? [];
+  const submittedSegmentCount = submittedSegmentRecordings.length;
+  const totalSegmentCount = prepSegments.length;
+  const allSegmentsSubmitted =
+    totalSegmentCount > 0 && submittedSegmentCount >= totalSegmentCount;
+  const activeSegment =
+    prepSegments[Math.min(Math.max(activeSegmentIndex, 0), Math.max(prepSegments.length - 1, 0))] ??
+    null;
+  const activeSegmentListened = Boolean(
+    activeSegment && completedSegmentIds.includes(activeSegment.id)
+  );
+  const activeSegmentSubmitted = Boolean(
+    activeSegment &&
+      submittedSegmentRecordings.some(
+        (item) =>
+          item.segmentId === activeSegment.id || item.segmentIndex === activeSegmentIndex
+      )
+  );
 
   const isStudentFacing = activeRole === "student" || currentUser?.role === "student";
 
   const canImproveCurrentSubmission = Boolean(
     selectedSession &&
       currentSubmission &&
-      currentSubmission.grade !== "A+" &&
+      currentSubmission.grade !== "A" &&
       isSessionWithinDeadline(selectedSession.dueDate)
   );
+
+  useEffect(() => {
+    if (!selectedSession || !prepSegments.length) {
+      setActiveSegmentIndex(0);
+      return;
+    }
+
+    const recordings = currentSubmission?.segmentRecordings ?? [];
+    const firstIncomplete = prepSegments.findIndex(
+      (segment, index) =>
+        !recordings.some(
+          (item) => item.segmentId === segment.id || item.segmentIndex === index
+        )
+    );
+    setActiveSegmentIndex(firstIncomplete >= 0 ? firstIncomplete : 0);
+    // Intentionally keyed by session/submission progress, not the whole objects.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedSession?.id, currentSubmission?.id, currentSubmission?.segmentRecordings?.length, prepSegments.length]);
 
   const canRecordCurrentSession = Boolean(
     !isStudentPreview &&
@@ -1301,6 +1335,14 @@ export default function Home() {
       setNotice("선생님 미리보기에서는 녹음할 수 없습니다.");
       return;
     }
+    if (!activeSegment) {
+      setNotice("녹음할 구간을 먼저 선택해 주세요.");
+      return;
+    }
+    if (!activeSegmentListened) {
+      setNotice("이 구간을 끝까지 들은 뒤 녹음해 주세요.");
+      return;
+    }
     if (!navigator.mediaDevices?.getUserMedia) {
       setNotice(
         isAppleMobileBrowser()
@@ -1483,6 +1525,13 @@ export default function Home() {
     if (isSpeaking && speakingSegmentId === nextSpeakingSegmentId) {
       stopNativePronunciation();
       return;
+    }
+
+    if (segmentId) {
+      const segmentIndex = prepSegments.findIndex((segment) => segment.id === segmentId);
+      if (segmentIndex >= 0) {
+        setActiveSegmentIndex(segmentIndex);
+      }
     }
 
     const speechText = (text ?? selectedSessionPassage).trim();
@@ -1733,8 +1782,13 @@ export default function Home() {
       setNotice("선생님 미리보기에서는 제출할 수 없습니다.");
       return;
     }
-    if (!selectedAssignment || !selectedSession || !selectedStudent || !audioBlob) {
+    if (!selectedAssignment || !selectedSession || !selectedStudent || !audioBlob || !activeSegment) {
       setNotice("제출할 녹음이 없습니다. 먼저 녹음하거나 파일을 선택해 주세요.");
+      return;
+    }
+
+    if (!activeSegmentListened) {
+      setNotice("이 구간을 끝까지 들은 뒤 녹음·제출해 주세요.");
       return;
     }
 
@@ -1764,7 +1818,7 @@ export default function Home() {
         (audioBlob.type || recordedMimeTypeRef.current || "audio/webm").split(";")[0]?.trim() ||
         "audio/webm";
       const extension = getAudioFileExtension(normalizedType);
-      const fileName = `reading-${selectedSession.id}.${extension}`;
+      const fileName = `segment-${selectedSession.id}-${activeSegmentIndex + 1}.${extension}`;
       // Rebuild blob with an explicit type — some Galaxy recordings have empty blob.type.
       const uploadBlob =
         audioBlob.type && audioBlob.type === normalizedType
@@ -1783,13 +1837,13 @@ export default function Home() {
       const formData = new FormData();
       formData.append("assignmentId", selectedAssignment.id);
       formData.append("sessionId", selectedSession.id);
+      formData.append("segmentIndex", String(activeSegmentIndex));
+      formData.append("segmentId", activeSegment.id);
       formData.append("durationSec", String(durationForSubmit));
-      formData.append("prepCompleted", String(prepCompleted));
-      formData.append("completedPrepSegments", String(completedSegmentIds.length));
-      formData.append("totalPrepSegments", String(prepSegments.length));
+      formData.append("totalSegments", String(Math.max(prepSegments.length, 1)));
       formData.append("audio", audioPart, fileName);
 
-      const response = await fetch("/api/submissions", {
+      const response = await fetch("/api/submissions/segments", {
         method: "POST",
         body: formData,
         credentials: "same-origin"
@@ -1826,15 +1880,28 @@ export default function Home() {
       ]);
       resetRecording();
 
+      const nextIncomplete = prepSegments.findIndex(
+        (segment, index) =>
+          !(submission.segmentRecordings ?? []).some(
+            (item) => item.segmentId === segment.id || item.segmentIndex === index
+          )
+      );
+      if (nextIncomplete >= 0) {
+        setActiveSegmentIndex(nextIncomplete);
+      }
+
       const improved =
         previousGrade && gradeRank[submission.grade] > gradeRank[previousGrade]
           ? ` ${previousGrade} → ${submission.grade}로 올랐어요!`
           : "";
+      const progressText = `${submission.segmentRecordings?.length ?? 0}/${prepSegments.length} 구간 제출`;
       const canImproveMore =
-        submission.grade !== "A+" && isSessionWithinDeadline(selectedSession.dueDate)
-          ? " 기간 안에 다시 녹음하면 더 높은 등급을 받을 수 있습니다."
+        submission.grade !== "A" && isSessionWithinDeadline(selectedSession.dueDate)
+          ? " 남은 구간을 마저 제출하면 A가 됩니다."
           : "";
-      setNotice(`제출 완료! 등급 ${submission.grade}.${improved}${canImproveMore}`);
+      setNotice(
+        `${activeSegmentIndex + 1}번 구간 제출 완료! ${progressText} · 등급 ${submission.grade}.${improved}${canImproveMore}`
+      );
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
       setNotice(
@@ -4095,12 +4162,34 @@ export default function Home() {
                                 {submission.grade}
                               </strong>
                             </div>
-                            <audio controls src={submission.audioUrl} />
+                            {(submission.segmentRecordings?.length ?? 0) > 0 ? (
+                              <div className="segment-audio-list">
+                                {submission.segmentRecordings?.map((segment) => (
+                                  <div className="segment-audio-item" key={segment.segmentId}>
+                                    <span>
+                                      {segment.segmentIndex + 1}번 구간 ·{" "}
+                                      {formatDuration(segment.durationSec)}
+                                    </span>
+                                    <audio
+                                      controls
+                                      playsInline
+                                      preload="metadata"
+                                      src={segment.audioUrl}
+                                    />
+                                  </div>
+                                ))}
+                              </div>
+                            ) : (
+                              <audio controls src={submission.audioUrl} />
+                            )}
                             <div className="submission-details">
                               <span>제출 {formatDateTime(submission.submittedAt)}</span>
                               <span>길이 {formatDuration(submission.durationSec)}</span>
                               <span>
-                                구간 듣기 {submission.completedPrepSegments ?? 0}/
+                                구간 제출 {submission.segmentRecordings?.length ??
+                                  submission.completedPrepSegments ??
+                                  0}
+                                /
                                 {submission.totalPrepSegments ?? 0}
                               </span>
                             </div>
@@ -4446,55 +4535,80 @@ export default function Home() {
                         <div className="prep-compact-bar">
                           <div>
                             <strong>
-                              듣기 준비 {completedSegmentIds.length}/{prepSegments.length}
+                              구간 제출 {submittedSegmentCount}/{totalSegmentCount || 0}
                             </strong>
                             <span>
-                              {prepCompleted
-                                ? "A+ 준비 완료 · 어려운 구간은 다시 들을 수 있어요"
-                                : remainingPrepCount > 0
-                                  ? `남은 구간 ${remainingPrepCount}개`
-                                  : "전체 듣기로도 A+ 준비 가능"}
+                              {allSegmentsSubmitted
+                                ? "모든 구간 제출 완료 · A"
+                                : submittedSegmentCount > 0
+                                  ? `일부 제출 · 등급 B · 남은 ${Math.max(totalSegmentCount - submittedSegmentCount, 0)}개`
+                                  : "구간마다 듣기 → 녹음 → 제출"}
                             </span>
-                          </div>
-                          <div className="button-row">
-                            <button
-                              className="primary-button"
-                              type="button"
-                              onClick={() =>
-                                isSpeaking && speakingSegmentId === "full"
-                                  ? stopNativePronunciation()
-                                  : playNativePronunciation()
-                              }
-                            >
-                              {isSpeaking && speakingSegmentId === "full" ? "듣기 중지" : "전체 듣기"}
-                            </button>
                           </div>
                         </div>
                         {prepSegments.length ? (
                           <div className="prep-segments">
                             {prepSegments.map((segment, segmentIndex) => {
-                              const isCompleted = completedSegmentIds.includes(segment.id);
-                              const isActive = speakingSegmentId === segment.id;
+                              const isListened = completedSegmentIds.includes(segment.id);
+                              const isSubmitted = submittedSegmentRecordings.some(
+                                (item) =>
+                                  item.segmentId === segment.id ||
+                                  item.segmentIndex === segmentIndex
+                              );
+                              const isSegmentSpeaking = speakingSegmentId === segment.id;
+                              const isWorking = activeSegmentIndex === segmentIndex;
 
                               return (
-                                <button
-                                  className={`prep-segment ${isCompleted ? "completed" : ""} ${
-                                    isActive ? "active" : ""
+                                <div
+                                  className={`prep-segment ${isSubmitted ? "submitted" : ""} ${
+                                    isListened ? "completed" : ""
+                                  } ${isWorking ? "active" : ""} ${
+                                    isSegmentSpeaking ? "speaking" : ""
                                   }`}
                                   key={segment.id}
-                                  type="button"
-                                  onClick={() => playNativePronunciation(segment.text, segment.id)}
                                 >
-                                  <span>{segmentIndex + 1}번 구간 듣기</span>
-                                  <p>{segment.text}</p>
-                                  <small>
-                                    {isActive
-                                      ? "재생 중 - 다시 누르면 멈춤"
-                                      : isCompleted
-                                        ? "다시 듣기"
-                                        : "클릭해서 끝까지 듣기"}
-                                  </small>
-                                </button>
+                                  <button
+                                    className="prep-segment-select"
+                                    type="button"
+                                    onClick={() => {
+                                      setActiveSegmentIndex(segmentIndex);
+                                      resetRecording();
+                                    }}
+                                  >
+                                    <span>
+                                      {segmentIndex + 1}번 구간
+                                      {isSubmitted ? " · 제출됨" : isListened ? " · 듣기 완료" : ""}
+                                    </span>
+                                    <p>{segment.text}</p>
+                                    <small>
+                                      {isWorking
+                                        ? "지금 이 구간을 진행 중"
+                                        : isSubmitted
+                                          ? "다시 녹음하려면 선택"
+                                          : "선택해서 듣기·녹음"}
+                                    </small>
+                                  </button>
+                                  <div className="button-row">
+                                    <button
+                                      className="primary-button"
+                                      type="button"
+                                      onClick={() => {
+                                        setActiveSegmentIndex(segmentIndex);
+                                        if (isSegmentSpeaking) {
+                                          stopNativePronunciation();
+                                        } else {
+                                          playNativePronunciation(segment.text, segment.id);
+                                        }
+                                      }}
+                                    >
+                                      {isSegmentSpeaking
+                                        ? "듣기 중지"
+                                        : isListened
+                                          ? "다시 듣기"
+                                          : "구간 듣기"}
+                                    </button>
+                                  </div>
+                                </div>
                               );
                             })}
                           </div>
@@ -4518,24 +4632,37 @@ export default function Home() {
                             {currentSubmission.feedback ||
                               (currentSubmission.status === "resubmit"
                                 ? "선생님 요청에 맞게 다시 녹음해 주세요."
-                                : "제출이 완료되었습니다.")}
+                                : allSegmentsSubmitted
+                                  ? "모든 구간 제출이 완료되었습니다."
+                                  : `${submittedSegmentCount}/${totalSegmentCount} 구간 제출 · 나머지를 마저 제출하면 A입니다.`)}
                           </p>
                           {currentSubmission.score ? (
                             <span>점수 {currentSubmission.score}/100</span>
                           ) : null}
-                          <audio controls src={currentSubmission.audioUrl} />
+                          {submittedSegmentRecordings.length ? (
+                            <div className="segment-audio-list">
+                              {submittedSegmentRecordings.map((segment) => (
+                                <div className="segment-audio-item" key={segment.segmentId}>
+                                  <span>{segment.segmentIndex + 1}번 구간</span>
+                                  <audio controls playsInline preload="metadata" src={segment.audioUrl} />
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <audio controls src={currentSubmission.audioUrl} />
+                          )}
                           {canImproveCurrentSubmission ? (
                             <p className="improve-hint">
                               지금 등급은 {currentSubmission.grade}입니다. 그달 말일(
-                              {formatAssignedDateLabel(selectedSession.dueDate)})까지 다시 녹음하면
-                              더 높은 등급으로 바꿀 수 있어요.
+                              {formatAssignedDateLabel(selectedSession.dueDate)})까지 남은 구간을
+                              제출하면 A로 올릴 수 있어요.
                             </p>
                           ) : null}
                         </div>
                       ) : (
                         <div className="feedback-box pending">
                           <strong>미제출</strong>
-                          <p>아직 녹음을 제출하지 않았습니다. 듣고 연습한 뒤 녹음해 제출하세요.</p>
+                          <p>아직 제출한 구간이 없습니다. 한 구간씩 듣고 녹음해 제출하세요.</p>
                         </div>
                       )}
                     </div>
@@ -4543,16 +4670,21 @@ export default function Home() {
                     <aside className="student-recorder-sticky">
                       <div className="recorder">
                         <div>
-                          <p className="eyebrow">Recorder</p>
+                          <p className="eyebrow">
+                            {activeSegment
+                              ? `${activeSegmentIndex + 1} / ${totalSegmentCount || 1} 구간`
+                              : "Recorder"}
+                          </p>
                           <h3>
                             {recordingState === "recording"
                               ? `녹음 중 ${formatDuration(recordingSec)}`
                               : recordingState === "ready"
-                                ? "제출 전 미리듣기"
-                                : currentSubmission
-                                  ? "다시 녹음하기"
-                                  : "녹음 준비"}
+                                ? "이 구간 미리듣기"
+                                : activeSegmentSubmitted
+                                  ? "이 구간 다시 녹음"
+                                  : "이 구간 녹음"}
                           </h3>
+                          {activeSegment ? <p className="helper-text">{activeSegment.text}</p> : null}
                         </div>
                         {isStudentPreview ? (
                           <p className="helper-text preview-recorder-note">
@@ -4584,6 +4716,11 @@ export default function Home() {
                           </div>
                         ) : canRecordCurrentSession ? (
                           <>
+                            {!activeSegmentListened ? (
+                              <p className="helper-text">
+                                먼저 이 구간 듣기를 끝까지 재생한 뒤 녹음할 수 있습니다.
+                              </p>
+                            ) : null}
                             <div className="button-row">
                               {recordingState === "recording" ? (
                                 <button
@@ -4597,6 +4734,7 @@ export default function Home() {
                                 <button
                                   className="primary-button"
                                   type="button"
+                                  disabled={!activeSegmentListened}
                                   onClick={startRecording}
                                 >
                                   녹음 시작
@@ -4616,20 +4754,23 @@ export default function Home() {
                               </button>
                               <button
                                 className="submit-button"
-                                disabled={isSaving || Boolean(audioBlob && audioBlob.size > MAX_UPLOAD_BYTES)}
+                                disabled={
+                                  isSaving ||
+                                  !activeSegmentListened ||
+                                  Boolean(audioBlob && audioBlob.size > MAX_UPLOAD_BYTES)
+                                }
                                 type="button"
                                 onClick={submitRecording}
                               >
                                 {isSaving
                                   ? "제출 중..."
-                                  : currentSubmission
-                                    ? "다시 제출하기"
-                                    : "최종 제출"}
+                                  : activeSegmentSubmitted
+                                    ? "이 구간 다시 제출"
+                                    : "이 구간 제출"}
                               </button>
                             </div>
                             <p className="helper-text">
-                              A+: 전체/구간 듣기 후 충분히 녹음 · A: 듣기 없이 정상 녹음 · B: 녹음이
-                              너무 짧음
+                              A: 모든 구간 제출 · B: 일부만 제출 · 미제출: 아직 없음
                             </p>
                           </>
                         ) : (

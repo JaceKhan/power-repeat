@@ -14,6 +14,12 @@ import {
 } from "@/lib/assignment-sessions";
 import { isSupabaseConfigured } from "@/lib/supabase-admin";
 import {
+  gradeFromSegmentProgress,
+  normalizeSegmentRecordings,
+  upsertSegmentRecordingList,
+  type SegmentRecording
+} from "@/lib/submission-grade";
+import {
   createSupabaseAssignment,
   createSupabaseClassGroup,
   createSupabaseStudent,
@@ -23,8 +29,11 @@ import {
   findSupabaseStudentByNameAndCode,
   getSupabaseHomeworkState,
   readSupabaseAudio,
-  reviewSupabaseSubmission
+  reviewSupabaseSubmission,
+  upsertSupabaseSegmentSubmission
 } from "@/lib/supabase-homework";
+
+export type { SegmentRecording };
 
 export type { AssignmentMode, AssignmentSession };
 
@@ -75,6 +84,8 @@ export type Submission = {
   prepCompleted: boolean;
   completedPrepSegments: number;
   totalPrepSegments: number;
+  /** Short per-prep-segment recordings. Empty/undefined for legacy one-shot submissions. */
+  segmentRecordings?: SegmentRecording[];
   audioUrl: string;
   audioFileName: string;
   audioContentType: string;
@@ -135,6 +146,17 @@ type CreateSubmissionInput = {
   prepCompleted: boolean;
   completedPrepSegments: number;
   totalPrepSegments: number;
+  audio: File;
+};
+
+type UpsertSegmentSubmissionInput = {
+  assignmentId: string;
+  sessionId: string;
+  studentId: string;
+  segmentIndex: number;
+  segmentId: string;
+  durationSec: number;
+  totalSegments: number;
   audio: File;
 };
 
@@ -375,24 +397,36 @@ const generateLoginCode = (students: Student[]) => {
 const normalizeSubmission = (submission: Submission, assignments: Assignment[]): Submission => {
   const assignment = assignments.find((item) => item.id === submission.assignmentId);
   const fallbackSessionId = assignment?.sessions[0]?.id || `${submission.assignmentId}-s1`;
+  const segmentRecordings = normalizeSegmentRecordings(submission.segmentRecordings);
   const totalPrepSegments = Number.isFinite(submission.totalPrepSegments)
     ? submission.totalPrepSegments
-    : 0;
-  const completedPrepSegments = Number.isFinite(submission.completedPrepSegments)
-    ? submission.completedPrepSegments
-    : 0;
+    : segmentRecordings.length > 0
+      ? Math.max(...segmentRecordings.map((item) => item.segmentIndex + 1), segmentRecordings.length)
+      : 0;
+  const completedPrepSegments =
+    segmentRecordings.length > 0
+      ? segmentRecordings.length
+      : Number.isFinite(submission.completedPrepSegments)
+        ? submission.completedPrepSegments
+        : 0;
   const prepCompleted =
     typeof submission.prepCompleted === "boolean"
       ? submission.prepCompleted
       : totalPrepSegments > 0 && completedPrepSegments >= totalPrepSegments;
+  const segmentGrade =
+    segmentRecordings.length > 0
+      ? gradeFromSegmentProgress(segmentRecordings.length, totalPrepSegments)
+      : null;
 
   return {
     ...submission,
     sessionId: submission.sessionId || fallbackSessionId,
+    segmentRecordings: segmentRecordings.length ? segmentRecordings : undefined,
     totalPrepSegments,
     completedPrepSegments,
     prepCompleted,
     grade:
+      segmentGrade ??
       submission.grade ??
       calculateSubmissionGrade({
         passage: assignment?.passage ?? "",
@@ -600,11 +634,12 @@ export const deleteAssignment = async (assignmentId: string) => {
   }
 
   const submissionsToDelete = data.submissions.filter((submission) => submission.assignmentId === id);
+  const audioFiles = submissionsToDelete.flatMap((submission) => [
+    submission.audioFileName,
+    ...(submission.segmentRecordings ?? []).map((item) => item.audioFileName)
+  ]);
   await Promise.all(
-    submissionsToDelete
-      .map((submission) => submission.audioFileName)
-      .filter(Boolean)
-      .map((fileName) => removeUploadIfPresent(fileName))
+    [...new Set(audioFiles.filter(Boolean))].map((fileName) => removeUploadIfPresent(fileName))
   );
 
   data.assignments = data.assignments.filter((assignment) => assignment.id !== id);
@@ -753,6 +788,11 @@ export const createSubmission = async (input: CreateSubmissionInput) => {
   if (previousSubmission?.audioFileName) {
     await removeUploadIfPresent(previousSubmission.audioFileName);
   }
+  for (const segment of previousSubmission?.segmentRecordings ?? []) {
+    if (segment.audioFileName) {
+      await removeUploadIfPresent(segment.audioFileName);
+    }
+  }
 
   const extension = getAudioExtension(input.audio);
   const audioFileName = `${randomUUID()}.${extension}`;
@@ -787,11 +827,122 @@ export const createSubmission = async (input: CreateSubmissionInput) => {
     prepCompleted,
     completedPrepSegments,
     totalPrepSegments,
+    segmentRecordings: undefined,
     audioUrl: `/api/audio/${audioFileName}`,
     audioFileName,
     audioContentType: input.audio.type || "audio/webm",
     durationSec,
     submittedAt: new Date().toISOString(),
+    status: "submitted",
+    feedback: previousSubmission?.status === "resubmit" ? undefined : previousSubmission?.feedback,
+    score: previousSubmission?.status === "resubmit" ? undefined : previousSubmission?.score
+  };
+
+  data.submissions = [
+    submission,
+    ...data.submissions.filter(
+      (item) => !(item.sessionId === session.id && item.studentId === studentId)
+    )
+  ];
+  await writeData(data);
+
+  return submission;
+};
+
+export const upsertSegmentSubmission = async (input: UpsertSegmentSubmissionInput) => {
+  if (isSupabaseConfigured()) {
+    return upsertSupabaseSegmentSubmission(input);
+  }
+
+  const assignmentId = assertText(input.assignmentId, "assignmentId");
+  const sessionId = assertText(input.sessionId, "sessionId");
+  const studentId = assertText(input.studentId, "studentId");
+  const segmentId = assertText(input.segmentId, "segmentId");
+
+  if (!input.audio || input.audio.size === 0) {
+    throw new Error("audio is required");
+  }
+
+  const segmentIndex = Math.max(Math.round(input.segmentIndex), 0);
+  const totalSegments = Math.max(Math.round(input.totalSegments), 1);
+  if (segmentIndex >= totalSegments) {
+    throw new Error("segmentIndex is out of range");
+  }
+
+  const data = await readData();
+  const assignment = data.assignments.find((item) => item.id === assignmentId);
+  const student = data.students.find((item) => item.id === studentId && item.active);
+
+  if (!assignment) {
+    throw new Error("assignment not found");
+  }
+
+  const session =
+    assignment.sessions.find((item) => item.id === sessionId) ||
+    (assignment.sessions.length === 1 ? assignment.sessions[0] : undefined);
+  if (!session) {
+    throw new Error("session not found");
+  }
+
+  if (!student) {
+    throw new Error("student not found");
+  }
+
+  if (!isStudentAssignmentTarget(assignment, student)) {
+    throw new Error("student is not assigned to this homework");
+  }
+
+  const previousSubmission = data.submissions.find(
+    (item) => item.sessionId === session.id && item.studentId === studentId
+  );
+  const previousSegments = normalizeSegmentRecordings(previousSubmission?.segmentRecordings);
+  const replaced = previousSegments.find(
+    (item) => item.segmentId === segmentId || item.segmentIndex === segmentIndex
+  );
+  if (replaced?.audioFileName) {
+    await removeUploadIfPresent(replaced.audioFileName);
+  }
+
+  const extension = getAudioExtension(input.audio);
+  const audioFileName = `${randomUUID()}.${extension}`;
+  const audioPath = path.join(UPLOAD_DIR, audioFileName);
+  const audioBuffer = Buffer.from(await input.audio.arrayBuffer());
+  await fs.writeFile(audioPath, audioBuffer);
+
+  const durationSec = Math.max(Math.round(input.durationSec), 1);
+  const now = new Date().toISOString();
+  const nextSegment: SegmentRecording = {
+    segmentIndex,
+    segmentId,
+    audioFileName,
+    audioUrl: `/api/audio/${audioFileName}`,
+    audioContentType: input.audio.type || "audio/webm",
+    durationSec,
+    submittedAt: now
+  };
+  const segmentRecordings = upsertSegmentRecordingList(previousSegments, nextSegment);
+  const grade = gradeFromSegmentProgress(segmentRecordings.length, totalSegments);
+  if (!grade) {
+    throw new Error("unable to grade segment submission");
+  }
+
+  const primary = segmentRecordings[segmentRecordings.length - 1] ?? nextSegment;
+  const submission: Submission = {
+    id: previousSubmission?.id || `sub-${randomUUID()}`,
+    assignmentId,
+    sessionId: session.id,
+    studentId,
+    studentName: student.name,
+    grade,
+    prepCompleted: segmentRecordings.length >= totalSegments,
+    completedPrepSegments: segmentRecordings.length,
+    totalPrepSegments: totalSegments,
+    segmentRecordings,
+    audioUrl: primary.audioUrl,
+    audioFileName: primary.audioFileName,
+    audioContentType: primary.audioContentType,
+    durationSec: segmentRecordings.reduce((sum, item) => sum + item.durationSec, 0),
+    submittedAt: now,
     status: "submitted",
     feedback: previousSubmission?.status === "resubmit" ? undefined : previousSubmission?.feedback,
     score: previousSubmission?.status === "resubmit" ? undefined : previousSubmission?.score
@@ -857,17 +1008,24 @@ export const readAudio = async (fileName: string) => {
   await ensureStorage();
   const audioPath = path.join(UPLOAD_DIR, safeFileName);
   const data = await readData();
-  const submission = data.submissions.find((item) => item.audioFileName === safeFileName);
+  const submission = data.submissions.find(
+    (item) =>
+      item.audioFileName === safeFileName ||
+      (item.segmentRecordings ?? []).some((segment) => segment.audioFileName === safeFileName)
+  );
 
   if (!submission) {
     throw new Error("audio not found");
   }
 
+  const segment = (submission.segmentRecordings ?? []).find(
+    (item) => item.audioFileName === safeFileName
+  );
   const buffer = await fs.readFile(audioPath);
 
   return {
     buffer,
-    contentType: submission.audioContentType || "audio/webm",
+    contentType: segment?.audioContentType || submission.audioContentType || "audio/webm",
     submission
   };
 };
