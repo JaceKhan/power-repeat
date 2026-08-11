@@ -1,15 +1,31 @@
-/** Mobile Chrome/Samsung workarounds for speechSynthesis + MediaRecorder. */
+/** Mobile Safari / Chrome workarounds for speechSynthesis + MediaRecorder. */
 
 export const isAndroidBrowser = () =>
   typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
+
+/** iPhone / iPad (including iPadOS desktop UA) */
+export const isAppleMobileBrowser = () => {
+  if (typeof navigator === "undefined") {
+    return false;
+  }
+  const ua = navigator.userAgent;
+  if (/iPhone|iPod|iPad/i.test(ua)) {
+    return true;
+  }
+  // iPadOS 13+ may report as Macintosh with touch
+  return /Macintosh/i.test(ua) && typeof document !== "undefined" && "ontouchend" in document;
+};
+
+export const isMobileRecordingBrowser = () => isAndroidBrowser() || isAppleMobileBrowser();
 
 export const getPreferredRecorderMimeType = () => {
   if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") {
     return undefined;
   }
 
-  const preferredTypes = isAndroidBrowser()
-    ? ["audio/mp4", "audio/aac", "audio/webm;codecs=opus", "audio/webm", "audio/ogg"]
+  // Safari/iOS only supports mp4/aac. Android is also more reliable with mp4.
+  const preferredTypes = isMobileRecordingBrowser()
+    ? ["audio/mp4", "audio/aac", "audio/mp4;codecs=mp4a.40.2", "audio/webm;codecs=opus", "audio/webm", "audio/ogg"]
     : ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/aac", "audio/ogg"];
 
   return preferredTypes.find((type) => MediaRecorder.isTypeSupported(type));
@@ -32,10 +48,15 @@ export const getAudioFileExtension = (mimeType: string) => {
   return "webm";
 };
 
-export const pickEnglishVoice = (voices: SpeechSynthesisVoice[]) =>
-  voices.find((voice) => voice.lang === "en-US" && /google|samsung|samantha|zira|natural/i.test(voice.name)) ??
-  voices.find((voice) => voice.lang.toLowerCase() === "en-us") ??
-  voices.find((voice) => voice.lang.toLowerCase().startsWith("en"));
+export const pickEnglishVoice = (voices: SpeechSynthesisVoice[]) => {
+  const normalized = voices.filter((voice) => voice.lang.toLowerCase().startsWith("en"));
+  return (
+    normalized.find((voice) => /samantha|karen|moira|daniel|fred|aaron|susan/i.test(voice.name)) ??
+    normalized.find((voice) => voice.lang.toLowerCase() === "en-us" && /google|samsung|natural|enhanced/i.test(voice.name)) ??
+    normalized.find((voice) => voice.lang.toLowerCase() === "en-us") ??
+    normalized[0]
+  );
+};
 
 export const waitForSpeechVoices = (timeoutMs = 1500): Promise<SpeechSynthesisVoice[]> =>
   new Promise((resolve) => {
@@ -73,7 +94,7 @@ export const waitForSpeechVoices = (timeoutMs = 1500): Promise<SpeechSynthesisVo
 
 /**
  * Chrome/Android often gets stuck after cancel() or during long utterances.
- * Calling resume() periodically keeps playback alive.
+ * Do NOT use this on iOS Safari — pause/resume breaks speech there.
  */
 export const startSpeechKeepalive = (synth: SpeechSynthesis) => {
   try {
@@ -92,4 +113,97 @@ export const startSpeechKeepalive = (synth: SpeechSynthesis) => {
       // ignore
     }
   }, 8000);
+};
+
+/** iOS Safari truncates long utterances; speak in short sentence chunks. */
+export const splitSpeechTextChunks = (text: string, maxLen = 160) => {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (!normalized) {
+    return [];
+  }
+  if (normalized.length <= maxLen) {
+    return [normalized];
+  }
+
+  const sentences = normalized.match(/[^.!?]+[.!?]+|[^.!?]+$/g) ?? [normalized];
+  const chunks: string[] = [];
+  let current = "";
+
+  sentences.forEach((sentence) => {
+    const piece = sentence.trim();
+    if (!piece) {
+      return;
+    }
+    if (!current) {
+      current = piece;
+      return;
+    }
+    if (`${current} ${piece}`.length <= maxLen) {
+      current = `${current} ${piece}`;
+      return;
+    }
+    chunks.push(current);
+    current = piece;
+  });
+
+  if (current) {
+    chunks.push(current);
+  }
+
+  // Hard-split any leftover oversize chunk.
+  return chunks.flatMap((chunk) => {
+    if (chunk.length <= maxLen) {
+      return [chunk];
+    }
+    const parts: string[] = [];
+    let rest = chunk;
+    while (rest.length > maxLen) {
+      let splitAt = rest.lastIndexOf(" ", maxLen);
+      if (splitAt < maxLen * 0.5) {
+        splitAt = maxLen;
+      }
+      parts.push(rest.slice(0, splitAt).trim());
+      rest = rest.slice(splitAt).trim();
+    }
+    if (rest) {
+      parts.push(rest);
+    }
+    return parts.filter(Boolean);
+  });
+};
+
+export const estimateSpeechDurationMs = (text: string, rate = 1) => {
+  const words = text.trim() ? text.trim().split(/\s+/).length : 0;
+  const safeRate = Math.max(rate, 0.5);
+  return Math.max(1800, Math.ceil((words / (130 * safeRate)) * 60_000) + 1200);
+};
+
+/** Best-effort unlock for iOS audio session inside a user gesture. */
+export const unlockMobileAudio = async () => {
+  if (typeof window === "undefined") {
+    return;
+  }
+
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) {
+      return;
+    }
+    const ctx = new AudioCtx();
+    if (ctx.state === "suspended") {
+      await ctx.resume();
+    }
+    const buffer = ctx.createBuffer(1, 1, 22050);
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(ctx.destination);
+    source.start(0);
+    window.setTimeout(() => {
+      void ctx.close();
+    }, 0);
+  } catch {
+    // ignore
+  }
 };
