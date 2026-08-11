@@ -417,7 +417,6 @@ export default function Home() {
   const [previewReturnCategory, setPreviewReturnCategory] = useState<"content" | "roster">("content");
   const [previewReturnAnchor, setPreviewReturnAnchor] = useState("assignment-create");
   const [previewPickerAssignment, setPreviewPickerAssignment] = useState<Assignment | null>(null);
-  const [prepSegmentsExpanded, setPrepSegmentsExpanded] = useState(false);
   const [statusClassFilter, setStatusClassFilter] = useState("all");
   const [form, setForm] = useState<AssignmentForm>(() => getInitialAssignmentForm());
   const [classForm, setClassForm] = useState({
@@ -543,11 +542,7 @@ export default function Home() {
 
   const prepCompleted =
     prepSegments.length > 0 && completedSegmentIds.length >= prepSegments.length;
-  const incompletePrepSegments = useMemo(
-    () => prepSegments.filter((segment) => !completedSegmentIds.includes(segment.id)),
-    [completedSegmentIds, prepSegments]
-  );
-  const visiblePrepSegments = prepSegmentsExpanded ? prepSegments : incompletePrepSegments;
+  const remainingPrepCount = prepSegments.length - completedSegmentIds.length;
 
   const isStudentFacing = activeRole === "student" || currentUser?.role === "student";
 
@@ -1622,7 +1617,6 @@ export default function Home() {
   const openHomeworkRecord = (item: VisibleSession) => {
     selectHomeworkSession(item);
     setSelectedCalendarDate(getSessionAssignedDate(item.session));
-    setPrepSegmentsExpanded(false);
     setStudentView("record");
   };
 
@@ -1872,7 +1866,6 @@ export default function Home() {
     if (focusDate) {
       setCalendarMonth(getMonthStart(new Date(`${focusDate}T12:00:00`)));
     }
-    setPrepSegmentsExpanded(false);
     resetRecording();
     setStudentView(openRecord ? "record" : "calendar");
     setPreviewReturnStep(options.returnStep ?? 1);
@@ -3888,7 +3881,7 @@ export default function Home() {
                       <div className="passage-box student-passage-box">
                         <p>{selectedSessionPassage}</p>
                       </div>
-                      <div className={`prep-panel compact ${prepSegmentsExpanded ? "expanded" : ""}`}>
+                      <div className="prep-panel compact">
                         <div className="prep-compact-bar">
                           <div>
                             <strong>
@@ -3896,9 +3889,9 @@ export default function Home() {
                             </strong>
                             <span>
                               {prepCompleted
-                                ? "A+ 준비 완료"
-                                : incompletePrepSegments.length
-                                  ? `남은 구간 ${incompletePrepSegments.length}개`
+                                ? "A+ 준비 완료 · 어려운 구간은 다시 들을 수 있어요"
+                                : remainingPrepCount > 0
+                                  ? `남은 구간 ${remainingPrepCount}개`
                                   : "전체 듣기로도 A+ 준비 가능"}
                             </span>
                           </div>
@@ -3914,20 +3907,11 @@ export default function Home() {
                             >
                               {isSpeaking && speakingSegmentId === "full" ? "듣기 중지" : "전체 듣기"}
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => setPrepSegmentsExpanded((current) => !current)}
-                            >
-                              {prepSegmentsExpanded ? "구간 접기" : "구간 보기"}
-                            </button>
                           </div>
                         </div>
-                        {visiblePrepSegments.length ? (
+                        {prepSegments.length ? (
                           <div className="prep-segments">
-                            {visiblePrepSegments.map((segment) => {
-                              const segmentIndex = prepSegments.findIndex(
-                                (entry) => entry.id === segment.id
-                              );
+                            {prepSegments.map((segment, segmentIndex) => {
                               const isCompleted = completedSegmentIds.includes(segment.id);
                               const isActive = speakingSegmentId === segment.id;
 
@@ -3946,15 +3930,13 @@ export default function Home() {
                                     {isActive
                                       ? "재생 중 - 다시 누르면 멈춤"
                                       : isCompleted
-                                        ? "완료"
+                                        ? "다시 듣기"
                                         : "클릭해서 끝까지 듣기"}
                                   </small>
                                 </button>
                               );
                             })}
                           </div>
-                        ) : prepSegments.length && prepCompleted && !prepSegmentsExpanded ? (
-                          <p className="helper-note">모든 구간 듣기를 마쳤습니다. 구간 보기로 다시 확인할 수 있어요.</p>
                         ) : null}
                       </div>
                       <div className="instructions">
