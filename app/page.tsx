@@ -1628,6 +1628,10 @@ export default function Home() {
 
   const backToHomeworkCalendar = () => {
     setStudentView("calendar");
+    // In teacher preview, show the student's full homework list rather than one pinned day.
+    if (isStudentPreview) {
+      setSelectedCalendarDate("");
+    }
     resetRecording();
   };
 
@@ -1852,16 +1856,25 @@ export default function Home() {
           isStudentAssignmentTarget(assignment, previewStudent) &&
           (!options.assignmentId || assignment.id === options.assignmentId)
       );
-    const targetSession = targetAssignment?.sessions[0];
+    const targetSession = options.assignmentId
+      ? targetAssignment?.sessions[0]
+      : undefined;
+    const openRecord = Boolean(options.openRecord && targetSession);
+    const focusDate = targetSession ? getSessionAssignedDate(targetSession) : "";
 
     setPreviewPickerAssignment(null);
     setSelectedStudentId(previewStudent.id);
     setSelectedAssignmentId(targetAssignment?.id ?? "");
     setSelectedSessionId(targetSession?.id ?? "");
-    setSelectedCalendarDate(targetSession ? getSessionAssignedDate(targetSession) : "");
+    // Only pin a calendar day when opening a specific homework record.
+    // Otherwise the homework list is filtered to that single day and looks "empty".
+    setSelectedCalendarDate(openRecord ? focusDate : "");
+    if (focusDate) {
+      setCalendarMonth(getMonthStart(new Date(`${focusDate}T12:00:00`)));
+    }
     setPrepSegmentsExpanded(false);
     resetRecording();
-    setStudentView(options.openRecord && targetSession ? "record" : "calendar");
+    setStudentView(openRecord ? "record" : "calendar");
     setPreviewReturnStep(options.returnStep ?? 1);
     setPreviewReturnCategory(options.returnCategory ?? "content");
     setPreviewReturnAnchor(options.returnAnchor ?? "assignment-create");
