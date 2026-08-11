@@ -36,6 +36,16 @@ import {
   unlockMobileAudio,
   waitForSpeechVoices
 } from "@/lib/browser-media";
+import {
+  copyTextToClipboard,
+  detectInAppBrowser,
+  getCurrentPageUrl,
+  getExternalBrowserHref,
+  getInAppBrowserLabel,
+  probeMediaCapabilities,
+  type InAppBrowserKind,
+  type MediaCapabilityReport
+} from "@/lib/browser-capability";
 
 type RecordingState = "idle" | "recording" | "ready";
 type AuthenticatedHomeworkState = HomeworkState & {
@@ -450,6 +460,9 @@ export default function Home() {
   const [feedbackDraft, setFeedbackDraft] = useState<Record<string, string>>({});
   const [scoreDraft, setScoreDraft] = useState<Record<string, number>>({});
   const [notice, setNotice] = useState("");
+  const [inAppBrowser, setInAppBrowser] = useState<InAppBrowserKind>(null);
+  const [mediaCapabilities, setMediaCapabilities] = useState<MediaCapabilityReport | null>(null);
+  const [allowInAppContinue, setAllowInAppContinue] = useState(false);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<BlobPart[]>([]);
   const timerRef = useRef<number | null>(null);
@@ -1094,6 +1107,14 @@ export default function Home() {
   }, [selectedAssignmentId, selectedSessionId, visibleSessions]);
 
   useEffect(() => {
+    const kind = detectInAppBrowser();
+    setInAppBrowser(kind);
+    setMediaCapabilities(probeMediaCapabilities());
+    if (kind && typeof window !== "undefined") {
+      const bypass = window.sessionStorage.getItem("power-repeat-allow-inapp") === "1";
+      setAllowInAppContinue(bypass);
+    }
+
     if (!("speechSynthesis" in window)) {
       return;
     }
@@ -2413,6 +2434,40 @@ export default function Home() {
     }
   };
 
+  const showExternalBrowserGate = Boolean(inAppBrowser) && !allowInAppContinue;
+  const pageUrl = typeof window === "undefined" ? "" : getCurrentPageUrl();
+  const externalBrowserHref = getExternalBrowserHref(pageUrl || getCurrentPageUrl(), inAppBrowser);
+  const recordingSupported = mediaCapabilities?.canRecord !== false;
+  const listeningSupported = mediaCapabilities?.canListen !== false;
+
+  const openInExternalBrowser = () => {
+    const href = getExternalBrowserHref(getCurrentPageUrl(), inAppBrowser);
+    if (!href) {
+      setNotice("외부 브라우저 주소를 만들지 못했습니다. 링크를 복사해 Chrome에서 열어 주세요.");
+      return;
+    }
+    // intent:// and kakaotalk:// must use location assign, not the Next.js router.
+    // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- external app scheme
+    window.location.href = href;
+  };
+
+  const copyHomeworkLink = async () => {
+    const copied = await copyTextToClipboard(getCurrentPageUrl());
+    setNotice(
+      copied
+        ? "링크를 복사했습니다. Chrome 또는 Safari 주소창에 붙여넣어 열어 주세요."
+        : "링크 복사에 실패했습니다. 주소창의 주소를 길게 눌러 복사해 주세요."
+    );
+  };
+
+  const continueInsideInAppBrowser = () => {
+    window.sessionStorage.setItem("power-repeat-allow-inapp", "1");
+    setAllowInAppContinue(true);
+    setNotice(
+      "앱 속 브라우저에서는 듣기/녹음이 자주 실패합니다. 문제가 있으면 Chrome 또는 Safari로 다시 열어 주세요."
+    );
+  };
+
   return (
     <main className="app-shell">
       <section className="hero">
@@ -2460,9 +2515,56 @@ export default function Home() {
         </button>
       ) : null}
 
+      {showExternalBrowserGate ? (
+        <section className="panel external-browser-gate" aria-live="polite">
+          <p className="eyebrow">Phone</p>
+          <h2>{getInAppBrowserLabel(inAppBrowser)} 안에서는 숙제를 할 수 없습니다</h2>
+          <p>
+            카카오톡·문자 같은 <strong>앱 속 브라우저</strong>에서는 발음 듣기와 녹음 제출이
+            막히는 경우가 많습니다. 아래 버튼으로 <strong>Chrome</strong>(갤럭시) 또는{" "}
+            <strong>Safari</strong>(아이폰)에서 다시 열어 주세요.
+          </p>
+          <ol className="external-browser-steps">
+            <li>
+              아래 <strong>외부 브라우저로 열기</strong>를 누릅니다.
+            </li>
+            <li>Chrome/Safari가 열리면 이름과 4자리 코드로 로그인합니다.</li>
+            <li>듣기 → 녹음 → 제출 순서로 숙제를 완료합니다.</li>
+          </ol>
+          <div className="button-row">
+            <a
+              className="primary-button external-browser-link"
+              href={externalBrowserHref || "#"}
+              onClick={(event) => {
+                event.preventDefault();
+                openInExternalBrowser();
+              }}
+            >
+              외부 브라우저로 열기
+            </a>
+            <button type="button" onClick={() => void copyHomeworkLink()}>
+              링크 복사
+            </button>
+          </div>
+          {isAppleMobileBrowser() ? (
+            <p className="helper-note">
+              아이폰: 오른쪽 아래 ··· 또는 공유 버튼 → <strong>Safari로 열기</strong>를 선택해도
+              됩니다.
+            </p>
+          ) : (
+            <p className="helper-note">
+              갤럭시: 버튼이 안 되면 링크를 복사한 뒤 Chrome 앱 주소창에 붙여넣으세요.
+            </p>
+          )}
+          <button className="ghost-button" type="button" onClick={continueInsideInAppBrowser}>
+            그래도 이 화면에서 계속 시도
+          </button>
+        </section>
+      ) : null}
+
       {isLoading ? <p className="empty">서버 학습 데이터를 불러오는 중입니다.</p> : null}
 
-      {currentUser ? (
+      {!showExternalBrowserGate && currentUser ? (
         <section className="session-bar">
           <div>
             <p className="eyebrow">
@@ -2482,7 +2584,7 @@ export default function Home() {
         </section>
       ) : null}
 
-      {!currentUser && !isLoading ? (
+      {!showExternalBrowserGate && !currentUser && !isLoading ? (
         <section className="panel auth-panel">
           <div>
             <p className="eyebrow">Login</p>
@@ -2490,6 +2592,10 @@ export default function Home() {
             <p>
               학생은 이름과 4자리 코드로 간편하게 들어가고, 선생님은 아이디와 비밀번호로
               로그인합니다.
+            </p>
+            <p className="helper-note mobile-browser-tip">
+              핸드폰에서는 카카오톡/문자 화면이 아니라 <strong>Chrome 또는 Safari</strong>로 열어
+              주세요. 앱 속에서 열면 듣기·녹음이 안 될 수 있습니다.
             </p>
           </div>
           <div className="login-card-grid">
@@ -2569,7 +2675,7 @@ export default function Home() {
         </section>
       ) : null}
 
-      {currentUser && activeRole === "teacher" ? (
+      {!showExternalBrowserGate && currentUser && activeRole === "teacher" ? (
         <>
           <nav className="teacher-category-tabs" aria-label="선생님 관리 카테고리">
             <button
@@ -3944,7 +4050,7 @@ export default function Home() {
           </article>
         </section>
         </>
-      ) : currentUser ? (
+      ) : !showExternalBrowserGate && currentUser ? (
         <section className={`student-shell student-view-${studentView}`}>
           {studentView === "calendar" ? (
             <article className="panel student-calendar-panel">
@@ -3955,6 +4061,18 @@ export default function Home() {
                   <p className="student-lead">
                     달력에서 숙제를 고르면 녹음 화면으로 이동합니다.
                   </p>
+                  {!recordingSupported || !listeningSupported ? (
+                    <p className="helper-note mobile-browser-tip">
+                      이 브라우저에서는{" "}
+                      {[
+                        !listeningSupported ? "듣기" : null,
+                        !recordingSupported ? "녹음" : null
+                      ]
+                        .filter(Boolean)
+                        .join("·")}{" "}
+                      기능이 제한될 수 있습니다. Chrome 또는 Safari로 다시 열어 주세요.
+                    </p>
+                  ) : null}
                 </div>
               </div>
               <div className="student-identity">
@@ -4326,6 +4444,29 @@ export default function Home() {
                             선생님 미리보기입니다. 본문·듣기·화면 흐름은 확인할 수 있지만 녹음과
                             제출은 할 수 없습니다.
                           </p>
+                        ) : !recordingSupported ? (
+                          <div className="mobile-capability-warning">
+                            <p>
+                              이 앱 속 브라우저에서는 녹음을 할 수 없습니다. Chrome 또는 Safari에서
+                              다시 열어 주세요.
+                            </p>
+                            <div className="button-row">
+                              <button
+                                className="primary-button"
+                                type="button"
+                                onClick={openInExternalBrowser}
+                              >
+                                외부 브라우저로 열기
+                              </button>
+                              <button type="button" onClick={() => void copyHomeworkLink()}>
+                                링크 복사
+                              </button>
+                            </div>
+                            <label className="upload-button">
+                              다른 앱에서 녹음한 파일 제출
+                              <input accept="audio/*" type="file" onChange={handleUploadFallback} />
+                            </label>
+                          </div>
                         ) : canRecordCurrentSession ? (
                           <>
                             <div className="button-row">
