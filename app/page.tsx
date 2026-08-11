@@ -28,8 +28,8 @@ import {
   estimateSpeechDurationMs,
   getAudioFileExtension,
   getPreferredRecorderMimeType,
-  isAndroidBrowser,
   isAppleMobileBrowser,
+  isMobileRecordingBrowser,
   pickEnglishVoice,
   splitSpeechTextChunks,
   startSpeechKeepalive,
@@ -464,8 +464,11 @@ export default function Home() {
   const [mediaCapabilities, setMediaCapabilities] = useState<MediaCapabilityReport | null>(null);
   const [allowInAppContinue, setAllowInAppContinue] = useState(false);
   const recorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<BlobPart[]>([]);
   const timerRef = useRef<number | null>(null);
+  const stopFinalizeTimerRef = useRef<number | null>(null);
+  const recordingFinalizedRef = useRef(false);
   const speechTokenRef = useRef(0);
   const speechKeepaliveRef = useRef<number | null>(null);
   const speechEndFallbackRef = useRef<number | null>(null);
@@ -1143,21 +1146,23 @@ export default function Home() {
     };
   }, []);
 
-  const resetRecording = () => {
-    setRecordingState("idle");
-    setRecordingSec(0);
-    revokeAudioPreview();
-    setAudioBlob(null);
-    stopNativePronunciation();
-    chunksRef.current = [];
-    recordedMimeTypeRef.current = "audio/webm";
-  };
-
   const stopTimer = () => {
     if (timerRef.current) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
     }
+  };
+
+  const clearStopFinalizeTimer = () => {
+    if (stopFinalizeTimerRef.current) {
+      window.clearTimeout(stopFinalizeTimerRef.current);
+      stopFinalizeTimerRef.current = null;
+    }
+  };
+
+  const releaseMediaStream = () => {
+    mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+    mediaStreamRef.current = null;
   };
 
   const clearSpeechKeepalive = () => {
@@ -1206,6 +1211,64 @@ export default function Home() {
     }
   };
 
+  const resetRecording = () => {
+    recordingFinalizedRef.current = true;
+    clearStopFinalizeTimer();
+    if (recorderRef.current && (recorderRef.current.state === "recording" || recorderRef.current.state === "paused")) {
+      try {
+        recorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    recorderRef.current = null;
+    releaseMediaStream();
+    setRecordingState("idle");
+    setRecordingSec(0);
+    revokeAudioPreview();
+    setAudioBlob(null);
+    stopNativePronunciation();
+    chunksRef.current = [];
+    recordedMimeTypeRef.current = "audio/webm";
+  };
+
+  const finalizeRecordingBlob = (resolvedType: string) => {
+    if (recordingFinalizedRef.current) {
+      return;
+    }
+    recordingFinalizedRef.current = true;
+    clearStopFinalizeTimer();
+    stopTimer();
+    releaseMediaStream();
+    recorderRef.current = null;
+
+    const typedChunk = chunksRef.current.find(
+      (part): part is Blob => part instanceof Blob && Boolean(part.type)
+    );
+    const chunkType = typedChunk?.type || resolvedType;
+    const blob = new Blob(chunksRef.current, { type: chunkType || resolvedType });
+    recordedMimeTypeRef.current = blob.type || resolvedType;
+
+    if (!blob.size) {
+      setRecordingState("idle");
+      setNotice(
+        "녹음 파일이 비어 있습니다. 녹음 시작 후 2초 이상 읽고, 다시 녹음해 주세요. 계속 안 되면 아래 ‘파일로 제출’을 사용하세요."
+      );
+      return;
+    }
+
+    setAudioBlob(blob);
+    setAudioPreviewFromBlob(blob);
+    setRecordingState("ready");
+    if (blob.size > MAX_UPLOAD_BYTES) {
+      setNotice(
+        `녹음 파일이 큽니다(${formatFileSize(blob.size)}). 제출 한도는 약 ${formatFileSize(MAX_UPLOAD_BYTES)}입니다. 다시 녹음하거나 더 짧은 파일로 제출해 주세요.`
+      );
+      return;
+    }
+    setNotice("녹음이 준비되었습니다. 미리듣기로 확인한 뒤 제출하세요.");
+  };
+
   const startRecording = async () => {
     if (isStudentPreview) {
       setNotice("선생님 미리보기에서는 녹음할 수 없습니다.");
@@ -1227,16 +1290,18 @@ export default function Home() {
         stopRecording();
       }
       stopNativePronunciation();
+      clearStopFinalizeTimer();
+      recordingFinalizedRef.current = false;
       setRecordingState("idle");
       setRecordingSec(0);
       revokeAudioPreview();
       setAudioBlob(null);
       chunksRef.current = [];
-      recordedMimeTypeRef.current = isAppleMobileBrowser() ? "audio/mp4" : "audio/webm";
+      recordedMimeTypeRef.current = isMobileRecordingBrowser() ? "audio/mp4" : "audio/webm";
 
-      // iOS is picky about constraint combos; keep the constraint set simple there.
+      // Keep constraints simple on phones; complex constraints break some Galaxy mics.
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: isAppleMobileBrowser()
+        audio: isMobileRecordingBrowser()
           ? true
           : {
               echoCancellation: true,
@@ -1244,9 +1309,11 @@ export default function Home() {
               channelCount: 1
             }
       });
+      mediaStreamRef.current = stream;
       const mimeType = getPreferredRecorderMimeType();
       const recorderOptions: MediaRecorderOptions = {};
-      if (!isAppleMobileBrowser()) {
+      // Bitrate hints can break mp4 recording on Samsung Chrome — only use on desktop webm.
+      if (!isMobileRecordingBrowser()) {
         recorderOptions.audioBitsPerSecond = SPEECH_AUDIO_BITS_PER_SECOND;
       }
       if (mimeType) {
@@ -1263,71 +1330,42 @@ export default function Home() {
         }
       }
       const resolvedType =
-        recorder.mimeType || mimeType || (isAppleMobileBrowser() ? "audio/mp4" : "audio/webm");
+        recorder.mimeType || mimeType || (isMobileRecordingBrowser() ? "audio/mp4" : "audio/webm");
       recordedMimeTypeRef.current = resolvedType;
 
       chunksRef.current = [];
-      let finalized = false;
-      const finalizeRecording = () => {
-        if (finalized) {
-          return;
-        }
-        finalized = true;
-        stopTimer();
-        stream.getTracks().forEach((track) => track.stop());
-        const typedChunk = chunksRef.current.find(
-          (part): part is Blob => part instanceof Blob && Boolean(part.type)
-        );
-        const chunkType = typedChunk?.type || resolvedType;
-        const blob = new Blob(chunksRef.current, { type: chunkType || resolvedType });
-        recordedMimeTypeRef.current = blob.type || resolvedType;
-        if (!blob.size) {
-          setRecordingState("idle");
-          setNotice("녹음 데이터가 비어 있습니다. 마이크 권한을 확인한 뒤 다시 녹음해 주세요.");
-          return;
-        }
-        setAudioBlob(blob);
-        setAudioPreviewFromBlob(blob);
-        setRecordingState("ready");
-        if (blob.size > MAX_UPLOAD_BYTES) {
-          setNotice(
-            `녹음 파일이 큽니다(${formatFileSize(blob.size)}). 제출 한도는 약 ${formatFileSize(MAX_UPLOAD_BYTES)}입니다. 다시 녹음하거나 더 짧은 파일로 제출해 주세요.`
-          );
-        }
-      };
-
       recorder.ondataavailable = (event) => {
         if (event.data && event.data.size > 0) {
           chunksRef.current.push(event.data);
         }
       };
       recorder.onerror = () => {
+        clearStopFinalizeTimer();
         stopTimer();
-        stream.getTracks().forEach((track) => track.stop());
+        releaseMediaStream();
+        recorderRef.current = null;
         setRecordingState("idle");
         setNotice(
           isAppleMobileBrowser()
             ? "녹음 중 오류가 났습니다. Safari에서 마이크 권한을 확인한 뒤 다시 시도해 주세요."
-            : "녹음 중 오류가 났습니다. Chrome 앱에서 다시 시도해 주세요."
+            : "녹음 중 오류가 났습니다. Chrome에서 마이크 권한을 확인한 뒤 다시 시도해 주세요."
         );
       };
       recorder.onstop = () => {
-        finalizeRecording();
+        finalizeRecordingBlob(resolvedType);
       };
 
       recorderRef.current = recorder;
-      // Android: timeslice can corrupt final blobs. iOS: timeslice helps ondataavailable/onstop fire.
-      if (isAndroidBrowser()) {
-        recorder.start();
-      } else {
-        recorder.start(1000);
-      }
+      // Frequent timeslice keeps Galaxy/Chrome from producing truncated preview/submit files.
+      recorder.start(1000);
       setRecordingState("recording");
+      setNotice("녹음 중입니다. 다 읽은 뒤 ‘녹음 끝내기’를 눌러 주세요.");
       timerRef.current = window.setInterval(() => {
         setRecordingSec((seconds) => seconds + 1);
       }, 1000);
     } catch {
       stopTimer();
+      releaseMediaStream();
       setRecordingState("idle");
       setNotice("마이크 권한을 확인해 주세요. 권한을 허용한 뒤 다시 녹음할 수 있습니다.");
     }
@@ -1335,22 +1373,29 @@ export default function Home() {
 
   const stopRecording = () => {
     const recorder = recorderRef.current;
-    recorderRef.current = null;
     if (!recorder) {
       return;
     }
-    if (recorder.state === "recording" || recorder.state === "paused") {
-      try {
-        recorder.requestData();
-      } catch {
-        // Some Android builds throw if no timeslice was used; stop() still finalizes.
-      }
-      try {
-        recorder.stop();
-      } catch {
-        setRecordingState("idle");
-        setNotice("녹음을 끝내지 못했습니다. 다시 녹음해 주세요.");
-      }
+    if (recorder.state !== "recording" && recorder.state !== "paused") {
+      return;
+    }
+
+    const resolvedType = recordedMimeTypeRef.current || "audio/webm";
+    clearStopFinalizeTimer();
+    // If onstop never fires (seen on some Android builds), finalize from collected chunks.
+    stopFinalizeTimerRef.current = window.setTimeout(() => {
+      finalizeRecordingBlob(resolvedType);
+    }, 2000);
+
+    try {
+      recorder.requestData();
+    } catch {
+      // ignore
+    }
+    try {
+      recorder.stop();
+    } catch {
+      finalizeRecordingBlob(resolvedType);
     }
   };
 
@@ -1387,6 +1432,7 @@ export default function Home() {
     const synth = window.speechSynthesis;
     const sessionId = selectedSession.id;
     const appleMobile = isAppleMobileBrowser();
+    const mobilePhone = isMobileRecordingBrowser();
     clearSpeechKeepalive();
     clearSpeechEndFallback();
     try {
@@ -1411,7 +1457,8 @@ export default function Home() {
       markPrepComplete(sessionId, segmentId);
     };
 
-    const chunks = appleMobile ? splitSpeechTextChunks(speechText) : [speechText];
+    // Chrome Android also truncates long utterances (~15s). Chunk on all phones.
+    const chunks = mobilePhone ? splitSpeechTextChunks(speechText, 140) : [speechText];
     let chunkIndex = 0;
 
     const speakChunk = (voices: SpeechSynthesisVoice[], index: number) => {
@@ -1427,8 +1474,7 @@ export default function Home() {
       const utterance = new SpeechSynthesisUtterance(chunkText);
       const preferredVoice = pickEnglishVoice(voices);
       utterance.lang = preferredVoice?.lang || "en-US";
-      // Safari is more stable near 1.0; keep our slower rate but clamp gently.
-      utterance.rate = appleMobile ? Math.min(Math.max(SPEECH_RATE, 0.7), 1) : SPEECH_RATE;
+      utterance.rate = mobilePhone ? Math.min(Math.max(SPEECH_RATE, 0.75), 1) : SPEECH_RATE;
       utterance.pitch = 1;
       utterance.volume = 1;
       if (preferredVoice) {
@@ -1447,7 +1493,8 @@ export default function Home() {
           return;
         }
         if (index < chunks.length - 1) {
-          speakChunk(voices, index + 1);
+          // Small gap helps Galaxy Chrome start the next chunk reliably.
+          window.setTimeout(() => speakChunk(voices, index + 1), mobilePhone ? 40 : 0);
           return;
         }
         finishSpeechSuccess();
@@ -1456,18 +1503,23 @@ export default function Home() {
         if (speechTokenRef.current !== speechToken) {
           return;
         }
-        clearSpeechKeepalive();
-        clearSpeechEndFallback();
-        setIsSpeaking(false);
-        setSpeakingSegmentId(null);
         const errorType = "error" in event ? String(event.error) : "";
         if (errorType === "interrupted" || errorType === "canceled") {
           return;
         }
+        // If a middle chunk fails, try the next chunk instead of aborting the whole listen.
+        if (index < chunks.length - 1) {
+          window.setTimeout(() => speakChunk(voices, index + 1), 60);
+          return;
+        }
+        clearSpeechKeepalive();
+        clearSpeechEndFallback();
+        setIsSpeaking(false);
+        setSpeakingSegmentId(null);
         setNotice(
           appleMobile
             ? "본문 듣기 재생에 실패했습니다. 무음 모드를 해제하고 Safari에서 다시 눌러 주세요."
-            : "본문 듣기 재생에 실패했습니다. 미디어 볼륨을 확인하고 Chrome 앱에서 다시 눌러 주세요."
+            : "본문 듣기 재생에 실패했습니다. 미디어 볼륨을 확인하고 Chrome에서 다시 눌러 주세요."
         );
       };
 
@@ -1502,20 +1554,26 @@ export default function Home() {
     setIsSpeaking(true);
     setSpeakingSegmentId(nextSpeakingSegmentId);
 
-    // iOS often skips onend; force-complete after the estimated duration.
+    // Never cancel mid-speech on timeout — that was cutting Galaxy Chrome listen short.
+    // Only mark complete if the engine already finished and onend was missed.
     speechEndFallbackRef.current = window.setTimeout(() => {
       if (speechTokenRef.current !== speechToken) {
         return;
       }
-      try {
-        if (synth.speaking || synth.pending) {
-          synth.cancel();
-        }
-      } catch {
-        // ignore
+      if (synth.speaking || synth.pending) {
+        // Still playing: check again later instead of cutting audio.
+        speechEndFallbackRef.current = window.setTimeout(() => {
+          if (speechTokenRef.current !== speechToken) {
+            return;
+          }
+          if (!synth.speaking && !synth.pending) {
+            finishSpeechSuccess();
+          }
+        }, estimateSpeechDurationMs(speechText, SPEECH_RATE));
+        return;
       }
       finishSpeechSuccess();
-    }, estimateSpeechDurationMs(speechText, appleMobile ? Math.min(SPEECH_RATE, 1) : SPEECH_RATE));
+    }, estimateSpeechDurationMs(speechText, mobilePhone ? Math.min(SPEECH_RATE, 1) : SPEECH_RATE));
 
     // Must speak inside the user-gesture turn; do not await voice loading first.
     const immediateVoices = synth.getVoices();
@@ -1664,19 +1722,25 @@ export default function Home() {
         "audio/webm";
       const extension = getAudioFileExtension(normalizedType);
       const fileName = `reading-${selectedSession.id}.${extension}`;
-      let audioPart: Blob = audioBlob;
+      // Rebuild blob with an explicit type — some Galaxy recordings have empty blob.type.
+      const uploadBlob =
+        audioBlob.type && audioBlob.type === normalizedType
+          ? audioBlob
+          : new Blob([audioBlob], { type: normalizedType });
+      let audioPart: Blob = uploadBlob;
       try {
         if (typeof File !== "undefined") {
-          audioPart = new File([audioBlob], fileName, { type: normalizedType });
+          audioPart = new File([uploadBlob], fileName, { type: normalizedType });
         }
       } catch {
-        audioPart = audioBlob;
+        audioPart = uploadBlob;
       }
 
+      const durationForSubmit = Math.max(recordingSec, 1);
       const formData = new FormData();
       formData.append("assignmentId", selectedAssignment.id);
       formData.append("sessionId", selectedSession.id);
-      formData.append("durationSec", String(Math.max(recordingSec, 1)));
+      formData.append("durationSec", String(durationForSubmit));
       formData.append("prepCompleted", String(prepCompleted));
       formData.append("completedPrepSegments", String(completedSegmentIds.length));
       formData.append("totalPrepSegments", String(prepSegments.length));
@@ -1684,7 +1748,8 @@ export default function Home() {
 
       const response = await fetch("/api/submissions", {
         method: "POST",
-        body: formData
+        body: formData,
+        credentials: "same-origin"
       });
 
       const payload = (await response.json().catch(() => null)) as
@@ -1695,10 +1760,17 @@ export default function Home() {
       if (!response.ok) {
         if (response.status === 413) {
           throw new Error(
-            `녹음 파일이 서버 업로드 한도를 초과했습니다. 앱에서 다시 녹음해 주세요. (현재 ${formatFileSize(audioBlob.size)})`
+            `녹음 파일이 서버 업로드 한도를 초과했습니다. 앱에서 다시 녹음해 주세요. (현재 ${formatFileSize(uploadBlob.size)})`
           );
         }
-        throw new Error(payload && "error" in payload && payload.error ? payload.error : `제출 실패 (${response.status})`);
+        if (response.status === 401 || response.status === 403) {
+          throw new Error("로그인이 만료되었습니다. 다시 로그인한 뒤 제출해 주세요.");
+        }
+        throw new Error(
+          payload && "error" in payload && payload.error
+            ? payload.error
+            : `제출 실패 (${response.status}). 파일 크기 ${formatFileSize(uploadBlob.size)}, 형식 ${normalizedType}`
+        );
       }
 
       const submission = payload as Submission;

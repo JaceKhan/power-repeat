@@ -93,8 +93,9 @@ export const waitForSpeechVoices = (timeoutMs = 1500): Promise<SpeechSynthesisVo
   });
 
 /**
- * Chrome/Android often gets stuck after cancel() or during long utterances.
- * Do NOT use this on iOS Safari — pause/resume breaks speech there.
+ * Chrome can leave speechSynthesis paused/stuck. Resume-only keepalive avoids the
+ * audible cut that pause()+resume() causes on Galaxy Chrome.
+ * Do NOT use pause/resume loops on iOS Safari.
  */
 export const startSpeechKeepalive = (synth: SpeechSynthesis) => {
   try {
@@ -105,14 +106,13 @@ export const startSpeechKeepalive = (synth: SpeechSynthesis) => {
 
   return window.setInterval(() => {
     try {
-      if (synth.speaking) {
-        synth.pause();
+      if (synth.speaking || synth.pending || synth.paused) {
         synth.resume();
       }
     } catch {
       // ignore
     }
-  }, 8000);
+  }, 5000);
 };
 
 /** iOS Safari truncates long utterances; speak in short sentence chunks. */
@@ -175,7 +175,8 @@ export const splitSpeechTextChunks = (text: string, maxLen = 160) => {
 export const estimateSpeechDurationMs = (text: string, rate = 1) => {
   const words = text.trim() ? text.trim().split(/\s+/).length : 0;
   const safeRate = Math.max(rate, 0.5);
-  return Math.max(1800, Math.ceil((words / (130 * safeRate)) * 60_000) + 1200);
+  // Browser TTS is slower than silent reading estimates; keep a generous buffer.
+  return Math.max(2500, Math.ceil((words / (110 * safeRate)) * 60_000) + 2500);
 };
 
 /** Best-effort unlock for iOS audio session inside a user gesture. */
