@@ -17,15 +17,23 @@ export async function POST(request: Request) {
     const formData = await request.formData();
     const audioValue = formData.get("audio");
 
-    if (!(audioValue instanceof Blob) || audioValue.size === 0) {
+    const isBlobLike =
+      !!audioValue &&
+      typeof audioValue === "object" &&
+      "size" in audioValue &&
+      "arrayBuffer" in audioValue &&
+      typeof (audioValue as Blob).arrayBuffer === "function";
+
+    if (!isBlobLike || !(audioValue as Blob).size) {
       throw new Error("audio is required");
     }
 
-    const audio = new File(
-      [audioValue],
-      audioValue instanceof File && audioValue.name ? audioValue.name : "recording.webm",
-      { type: audioValue.type || "audio/webm" }
-    );
+    const audioBlob = audioValue as Blob;
+    const audioName =
+      audioValue instanceof File && audioValue.name ? audioValue.name : "recording.webm";
+    const audio = new File([audioBlob], audioName, {
+      type: audioBlob.type || "audio/webm"
+    });
 
     const submission = await createSubmission({
       assignmentId: String(formData.get("assignmentId") ?? ""),
