@@ -18,7 +18,7 @@ import {
   formatAssignedDateLabel,
   getSessionPassage,
   getSessionPrepSegments,
-  getWeekSunday,
+  getMonthEndDate,
   isStudentAssignmentTarget,
   type SessionDraft
 } from "@/lib/assignment-sessions";
@@ -319,7 +319,7 @@ const getDraftSummary = (mode: AssignmentMode, draft: SessionDraft) => {
 
 const formatSessionScheduleLabel = (assignedDate: string, dueDate?: string) =>
   `배정 ${formatAssignedDateLabel(assignedDate)} · ~${formatAssignedDateLabel(
-    dueDate || getWeekSunday(assignedDate)
+    dueDate || getMonthEndDate(assignedDate)
   )}까지`;
 
 const buildFormWithAssignedDates = (
@@ -343,7 +343,7 @@ const buildFormWithAssignedDates = (
   const sessionCount = form.mode === "single" ? 1 : clampSessionCount(sessionDates.length);
   const nextForm: AssignmentForm = {
     ...form,
-    dueDate: getWeekSunday(sessionDates[sessionDates.length - 1]),
+    dueDate: getMonthEndDate(sessionDates[sessionDates.length - 1]),
     sessionCount
   };
 
@@ -1512,7 +1512,7 @@ export default function Home() {
         return {
           ...draftWithChanges,
           assignedDate,
-          dueDate: assignedDate ? getWeekSunday(assignedDate) : draftWithChanges.dueDate,
+          dueDate: assignedDate ? getMonthEndDate(assignedDate) : draftWithChanges.dueDate,
           segmentStart,
           segmentEnd
         };
@@ -2565,7 +2565,7 @@ export default function Home() {
               {assignStep === 2 ? (
                 <>
                   <p className="assign-step-copy">
-                    배정 방식과 날짜를 고르세요. 학생은 그날 하는 것이 원칙이고, 그 주 일요일까지
+                    배정 방식과 날짜를 고르세요. 학생은 그날 하는 것이 원칙이고, 그달 말일까지
                     제출할 수 있습니다.
                   </p>
                   <div className="assign-summary">
@@ -3665,7 +3665,7 @@ export default function Home() {
               ) : null}
               <div className="homework-calendar student-homework-calendar">
                 <p className="calendar-guidance">
-                  배정된 요일에 하는 것이 원칙이며, 그 주 일요일까지 완료하면 됩니다. 같은 날 숙제가
+                  배정된 요일에 하는 것이 원칙이며, 그달 말일까지 완료하면 됩니다. 같은 날 숙제가
                   여러 개면 칸이 나뉘고, 블록을 누르면 해당 숙제로 이동합니다.
                 </p>
                 <div className="calendar-header">
@@ -3983,7 +3983,7 @@ export default function Home() {
                           <audio controls src={currentSubmission.audioUrl} />
                           {canImproveCurrentSubmission ? (
                             <p className="improve-hint">
-                              지금 등급은 {currentSubmission.grade}입니다. 일요일(
+                              지금 등급은 {currentSubmission.grade}입니다. 그달 말일(
                               {formatAssignedDateLabel(selectedSession.dueDate)})까지 다시 녹음하면
                               더 높은 등급으로 바꿀 수 있어요.
                             </p>

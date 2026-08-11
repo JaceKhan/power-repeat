@@ -53,13 +53,11 @@ export const addDaysToDateString = (dateString: string, days: number) => {
   return date.toISOString().slice(0, 10);
 };
 
-/** Soft deadline: Sunday of the week that contains the assigned day (Mon–Sun week). */
-export const getWeekSunday = (dateString: string) => {
+/** Soft deadline: last calendar day of the month that contains the assigned day. */
+export const getMonthEndDate = (dateString: string) => {
   const date = new Date(`${dateString}T12:00:00`);
-  const day = date.getDay(); // 0 Sun ... 6 Sat
-  const diff = day === 0 ? 0 : 7 - day;
-  date.setDate(date.getDate() + diff);
-  return date.toISOString().slice(0, 10);
+  const end = new Date(date.getFullYear(), date.getMonth() + 1, 0, 12, 0, 0);
+  return end.toISOString().slice(0, 10);
 };
 
 export const formatAssignedDateLabel = (dateString: string) =>
@@ -94,7 +92,7 @@ const toDraft = (
   segmentEnd: number
 ): SessionDraft => ({
   assignedDate,
-  dueDate: getWeekSunday(assignedDate),
+  dueDate: getMonthEndDate(assignedDate),
   segmentStart,
   segmentEnd
 });
@@ -151,7 +149,7 @@ export const materializeSessions = (drafts: SessionDraft[], assignmentId?: strin
       id: assignmentId ? `${assignmentId}-s${index + 1}` : `s-${randomUUID()}`,
       index: index + 1,
       assignedDate,
-      dueDate: draft.dueDate || getWeekSunday(assignedDate),
+      dueDate: getMonthEndDate(assignedDate),
       segmentStart: draft.segmentStart,
       segmentEnd: draft.segmentEnd
     };
@@ -195,7 +193,7 @@ export const normalizeSession = (
     id: session.id || `${assignmentId}-s${index + 1}`,
     index: session.index || index + 1,
     assignedDate,
-    dueDate: session.dueDate || getWeekSunday(assignedDate),
+    dueDate: getMonthEndDate(assignedDate),
     segmentStart: Number.isFinite(session.segmentStart) ? Number(session.segmentStart) : 0,
     segmentEnd: Number.isFinite(session.segmentEnd) ? Number(session.segmentEnd) : 0
   };
@@ -213,27 +211,31 @@ export const ensureAssignmentSessions = <
   assignment: T
 ): T & { mode: AssignmentMode; sessions: AssignmentSession[] } => {
   if (assignment.sessions?.length) {
+    const sessions = assignment.sessions.map((session, index) =>
+      normalizeSession(session, index, assignment.id)
+    );
     return {
       ...assignment,
-      mode: assignment.mode ?? (assignment.sessions.length > 1 ? "split" : "single"),
-      sessions: assignment.sessions.map((session, index) =>
-        normalizeSession(session, index, assignment.id)
-      )
+      mode: assignment.mode ?? (sessions.length > 1 ? "split" : "single"),
+      dueDate: sessions[sessions.length - 1]?.dueDate || assignment.dueDate,
+      sessions
     };
   }
 
   const segments = splitPassageIntoPrepSegments(assignment.passage);
   const lastSegment = Math.max(segments.length - 1, 0);
   const assignedDate = assignment.dueDate;
+  const dueDate = getMonthEndDate(assignedDate);
   return {
     ...assignment,
     mode: "single",
+    dueDate,
     sessions: [
       {
         id: `${assignment.id}-s1`,
         index: 1,
         assignedDate,
-        dueDate: getWeekSunday(assignedDate),
+        dueDate,
         segmentStart: 0,
         segmentEnd: lastSegment
       }
