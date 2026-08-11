@@ -121,13 +121,19 @@ export const probeMediaCapabilities = (): MediaCapabilityReport => {
   const hasGetUserMedia = Boolean(navigator.mediaDevices?.getUserMedia);
   const hasSpeechSynthesis =
     "speechSynthesis" in window && "SpeechSynthesisUtterance" in window;
+  const hasAudioContext = Boolean(
+    window.AudioContext ||
+      (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+  );
 
   return {
     hasMediaRecorder,
     hasGetUserMedia,
     hasSpeechSynthesis,
-    canRecord: hasMediaRecorder && hasGetUserMedia,
-    canListen: hasSpeechSynthesis
+    // Phones can record via Web Audio even when MediaRecorder is flaky/missing.
+    canRecord: hasGetUserMedia && (hasMediaRecorder || hasAudioContext),
+    // Listen uses server TTS first; browser speechSynthesis is only a fallback.
+    canListen: true
   };
 };
 

@@ -25,14 +25,12 @@ import {
 import { splitPassageIntoPrepSegments, type PrepSegment } from "@/lib/passage-segments";
 import { getAssignmentColorKey, getPassageColorClass, getPassageColorIndex } from "@/lib/passage-colors";
 import {
-  estimateSpeechDurationMs,
   getAudioFileExtension,
   getPreferredRecorderMimeType,
   isAppleMobileBrowser,
   isMobileRecordingBrowser,
   pickEnglishVoice,
   splitSpeechTextChunks,
-  startSpeechKeepalive,
   unlockMobileAudio,
   waitForSpeechVoices
 } from "@/lib/browser-media";
@@ -46,6 +44,7 @@ import {
   type InAppBrowserKind,
   type MediaCapabilityReport
 } from "@/lib/browser-capability";
+import { createWavRecorder, type WavRecorderHandle } from "@/lib/wav-recorder";
 
 type RecordingState = "idle" | "recording" | "ready";
 type AuthenticatedHomeworkState = HomeworkState & {
@@ -464,6 +463,7 @@ export default function Home() {
   const [mediaCapabilities, setMediaCapabilities] = useState<MediaCapabilityReport | null>(null);
   const [allowInAppContinue, setAllowInAppContinue] = useState(false);
   const recorderRef = useRef<MediaRecorder | null>(null);
+  const wavRecorderRef = useRef<WavRecorderHandle | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<BlobPart[]>([]);
   const timerRef = useRef<number | null>(null);
@@ -474,6 +474,8 @@ export default function Home() {
   const speechEndFallbackRef = useRef<number | null>(null);
   const audioUnlockedRef = useRef(false);
   const audioPreviewUrlRef = useRef("");
+  const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
+  const ttsObjectUrlRef = useRef("");
   const recordedMimeTypeRef = useRef("audio/webm");
 
   const revokeAudioPreview = () => {
@@ -1211,9 +1213,34 @@ export default function Home() {
     }
   };
 
+  const clearTtsAudio = () => {
+    if (ttsAudioRef.current) {
+      try {
+        ttsAudioRef.current.pause();
+        ttsAudioRef.current.removeAttribute("src");
+        ttsAudioRef.current.load();
+      } catch {
+        // ignore
+      }
+      ttsAudioRef.current = null;
+    }
+    if (ttsObjectUrlRef.current) {
+      URL.revokeObjectURL(ttsObjectUrlRef.current);
+      ttsObjectUrlRef.current = "";
+    }
+  };
+
   const resetRecording = () => {
     recordingFinalizedRef.current = true;
     clearStopFinalizeTimer();
+    if (wavRecorderRef.current) {
+      try {
+        wavRecorderRef.current.discard();
+      } catch {
+        // ignore
+      }
+      wavRecorderRef.current = null;
+    }
     if (recorderRef.current && (recorderRef.current.state === "recording" || recorderRef.current.state === "paused")) {
       try {
         recorderRef.current.stop();
@@ -1274,7 +1301,7 @@ export default function Home() {
       setNotice("선생님 미리보기에서는 녹음할 수 없습니다.");
       return;
     }
-    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+    if (!navigator.mediaDevices?.getUserMedia) {
       setNotice(
         isAppleMobileBrowser()
           ? "이 브라우저는 녹음을 지원하지 않습니다. Safari에서 다시 열어 주세요."
@@ -1285,8 +1312,7 @@ export default function Home() {
 
     try {
       ensureMobileAudioUnlocked();
-      // TTS can hold the audio focus on mobile and break mic capture.
-      if (recorderRef.current) {
+      if (recorderRef.current || wavRecorderRef.current) {
         stopRecording();
       }
       stopNativePronunciation();
@@ -1297,25 +1323,39 @@ export default function Home() {
       revokeAudioPreview();
       setAudioBlob(null);
       chunksRef.current = [];
-      recordedMimeTypeRef.current = isMobileRecordingBrowser() ? "audio/mp4" : "audio/webm";
 
-      // Keep constraints simple on phones; complex constraints break some Galaxy mics.
+      // Phones: Web Audio WAV is far more reliable than MediaRecorder on Galaxy Chrome.
+      if (isMobileRecordingBrowser()) {
+        const wavRecorder = await createWavRecorder();
+        wavRecorderRef.current = wavRecorder;
+        recordedMimeTypeRef.current = "audio/wav";
+        wavRecorder.start();
+        setRecordingState("recording");
+        setNotice("녹음 중입니다. 다 읽은 뒤 ‘녹음 끝내기’를 눌러 주세요.");
+        timerRef.current = window.setInterval(() => {
+          setRecordingSec((seconds) => seconds + 1);
+        }, 1000);
+        return;
+      }
+
+      if (typeof MediaRecorder === "undefined") {
+        setNotice("이 브라우저는 녹음을 지원하지 않습니다. 최신 Chrome을 사용해 주세요.");
+        return;
+      }
+
+      recordedMimeTypeRef.current = "audio/webm";
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: isMobileRecordingBrowser()
-          ? true
-          : {
-              echoCancellation: true,
-              noiseSuppression: true,
-              channelCount: 1
-            }
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          channelCount: 1
+        }
       });
       mediaStreamRef.current = stream;
       const mimeType = getPreferredRecorderMimeType();
-      const recorderOptions: MediaRecorderOptions = {};
-      // Bitrate hints can break mp4 recording on Samsung Chrome — only use on desktop webm.
-      if (!isMobileRecordingBrowser()) {
-        recorderOptions.audioBitsPerSecond = SPEECH_AUDIO_BITS_PER_SECOND;
-      }
+      const recorderOptions: MediaRecorderOptions = {
+        audioBitsPerSecond: SPEECH_AUDIO_BITS_PER_SECOND
+      };
       if (mimeType) {
         recorderOptions.mimeType = mimeType;
       }
@@ -1329,8 +1369,7 @@ export default function Home() {
           recorder = new MediaRecorder(stream);
         }
       }
-      const resolvedType =
-        recorder.mimeType || mimeType || (isMobileRecordingBrowser() ? "audio/mp4" : "audio/webm");
+      const resolvedType = recorder.mimeType || mimeType || "audio/webm";
       recordedMimeTypeRef.current = resolvedType;
 
       chunksRef.current = [];
@@ -1345,18 +1384,13 @@ export default function Home() {
         releaseMediaStream();
         recorderRef.current = null;
         setRecordingState("idle");
-        setNotice(
-          isAppleMobileBrowser()
-            ? "녹음 중 오류가 났습니다. Safari에서 마이크 권한을 확인한 뒤 다시 시도해 주세요."
-            : "녹음 중 오류가 났습니다. Chrome에서 마이크 권한을 확인한 뒤 다시 시도해 주세요."
-        );
+        setNotice("녹음 중 오류가 났습니다. Chrome에서 마이크 권한을 확인한 뒤 다시 시도해 주세요.");
       };
       recorder.onstop = () => {
         finalizeRecordingBlob(resolvedType);
       };
 
       recorderRef.current = recorder;
-      // Frequent timeslice keeps Galaxy/Chrome from producing truncated preview/submit files.
       recorder.start(1000);
       setRecordingState("recording");
       setNotice("녹음 중입니다. 다 읽은 뒤 ‘녹음 끝내기’를 눌러 주세요.");
@@ -1366,12 +1400,54 @@ export default function Home() {
     } catch {
       stopTimer();
       releaseMediaStream();
+      if (wavRecorderRef.current) {
+        try {
+          wavRecorderRef.current.discard();
+        } catch {
+          // ignore
+        }
+        wavRecorderRef.current = null;
+      }
       setRecordingState("idle");
       setNotice("마이크 권한을 확인해 주세요. 권한을 허용한 뒤 다시 녹음할 수 있습니다.");
     }
   };
 
   const stopRecording = () => {
+    const wavRecorder = wavRecorderRef.current;
+    if (wavRecorder) {
+      wavRecorderRef.current = null;
+      void (async () => {
+        try {
+          const blob = await wavRecorder.stop();
+          stopTimer();
+          recordingFinalizedRef.current = true;
+          recordedMimeTypeRef.current = "audio/wav";
+          if (!blob.size) {
+            setRecordingState("idle");
+            setNotice("녹음 파일이 비어 있습니다. 다시 녹음해 주세요.");
+            return;
+          }
+          setRecordingSec((current) => Math.max(current, wavRecorder.getElapsedSec()));
+          setAudioBlob(blob);
+          setAudioPreviewFromBlob(blob);
+          setRecordingState("ready");
+          if (blob.size > MAX_UPLOAD_BYTES) {
+            setNotice(
+              `녹음 파일이 큽니다(${formatFileSize(blob.size)}). 제출 한도는 약 ${formatFileSize(MAX_UPLOAD_BYTES)}입니다. 더 짧게 녹음해 주세요.`
+            );
+            return;
+          }
+          setNotice("녹음이 준비되었습니다. 미리듣기로 확인한 뒤 제출하세요.");
+        } catch {
+          stopTimer();
+          setRecordingState("idle");
+          setNotice("녹음을 끝내지 못했습니다. 다시 녹음해 주세요.");
+        }
+      })();
+      return;
+    }
+
     const recorder = recorderRef.current;
     if (!recorder) {
       return;
@@ -1382,7 +1458,6 @@ export default function Home() {
 
     const resolvedType = recordedMimeTypeRef.current || "audio/webm";
     clearStopFinalizeTimer();
-    // If onstop never fires (seen on some Android builds), finalize from collected chunks.
     stopFinalizeTimerRef.current = window.setTimeout(() => {
       finalizeRecordingBlob(resolvedType);
     }, 2000);
@@ -1404,15 +1479,6 @@ export default function Home() {
       return;
     }
 
-    if (!("speechSynthesis" in window) || !("SpeechSynthesisUtterance" in window)) {
-      setNotice(
-        isAppleMobileBrowser()
-          ? "이 브라우저는 본문 듣기를 지원하지 않습니다. Safari에서 다시 열어 주세요."
-          : "이 브라우저는 본문 듣기를 지원하지 않습니다. Chrome 앱으로 열어 주세요."
-      );
-      return;
-    }
-
     const nextSpeakingSegmentId = segmentId ?? "full";
     if (isSpeaking && speakingSegmentId === nextSpeakingSegmentId) {
       stopNativePronunciation();
@@ -1426,22 +1492,15 @@ export default function Home() {
     }
 
     ensureMobileAudioUnlocked();
-
     const speechToken = speechTokenRef.current + 1;
     speechTokenRef.current = speechToken;
-    const synth = window.speechSynthesis;
     const sessionId = selectedSession.id;
     const appleMobile = isAppleMobileBrowser();
-    const mobilePhone = isMobileRecordingBrowser();
     clearSpeechKeepalive();
     clearSpeechEndFallback();
+    clearTtsAudio();
     try {
-      if (synth.speaking || synth.pending) {
-        synth.cancel();
-      }
-      if (!appleMobile) {
-        synth.resume();
-      }
+      window.speechSynthesis?.cancel();
     } catch {
       // ignore
     }
@@ -1452,148 +1511,132 @@ export default function Home() {
       }
       clearSpeechKeepalive();
       clearSpeechEndFallback();
+      clearTtsAudio();
       setIsSpeaking(false);
       setSpeakingSegmentId(null);
       markPrepComplete(sessionId, segmentId);
     };
 
-    // Chrome Android also truncates long utterances (~15s). Chunk on all phones.
-    const chunks = mobilePhone ? splitSpeechTextChunks(speechText, 140) : [speechText];
-    let chunkIndex = 0;
-
-    const speakChunk = (voices: SpeechSynthesisVoice[], index: number) => {
-      if (speechTokenRef.current !== speechToken) {
-        return;
-      }
-      const chunkText = chunks[index];
-      if (!chunkText) {
-        finishSpeechSuccess();
-        return;
-      }
-
-      const utterance = new SpeechSynthesisUtterance(chunkText);
-      const preferredVoice = pickEnglishVoice(voices);
-      utterance.lang = preferredVoice?.lang || "en-US";
-      utterance.rate = mobilePhone ? Math.min(Math.max(SPEECH_RATE, 0.75), 1) : SPEECH_RATE;
-      utterance.pitch = 1;
-      utterance.volume = 1;
-      if (preferredVoice) {
-        utterance.voice = preferredVoice;
-      }
-
-      utterance.onstart = () => {
-        if (speechTokenRef.current !== speechToken || appleMobile) {
-          return;
-        }
-        clearSpeechKeepalive();
-        speechKeepaliveRef.current = startSpeechKeepalive(synth);
-      };
-      utterance.onend = () => {
-        if (speechTokenRef.current !== speechToken) {
-          return;
-        }
-        if (index < chunks.length - 1) {
-          // Small gap helps Galaxy Chrome start the next chunk reliably.
-          window.setTimeout(() => speakChunk(voices, index + 1), mobilePhone ? 40 : 0);
-          return;
-        }
-        finishSpeechSuccess();
-      };
-      utterance.onerror = (event) => {
-        if (speechTokenRef.current !== speechToken) {
-          return;
-        }
-        const errorType = "error" in event ? String(event.error) : "";
-        if (errorType === "interrupted" || errorType === "canceled") {
-          return;
-        }
-        // If a middle chunk fails, try the next chunk instead of aborting the whole listen.
-        if (index < chunks.length - 1) {
-          window.setTimeout(() => speakChunk(voices, index + 1), 60);
-          return;
-        }
-        clearSpeechKeepalive();
-        clearSpeechEndFallback();
+    const playBrowserSpeechFallback = () => {
+      if (!("speechSynthesis" in window) || !("SpeechSynthesisUtterance" in window)) {
         setIsSpeaking(false);
         setSpeakingSegmentId(null);
         setNotice(
           appleMobile
-            ? "본문 듣기 재생에 실패했습니다. 무음 모드를 해제하고 Safari에서 다시 눌러 주세요."
-            : "본문 듣기 재생에 실패했습니다. 미디어 볼륨을 확인하고 Chrome에서 다시 눌러 주세요."
+            ? "본문 듣기를 준비하지 못했습니다. Safari에서 다시 시도해 주세요."
+            : "본문 듣기를 준비하지 못했습니다. Chrome에서 다시 시도해 주세요."
         );
-      };
-
-      try {
-        if (!appleMobile) {
-          synth.resume();
-        }
-      } catch {
-        // ignore
+        return;
       }
-      synth.speak(utterance);
-      chunkIndex = index;
 
-      if (!appleMobile) {
-        // Galaxy/Chrome sometimes drops the first speak after cancel(); retry once.
-        window.setTimeout(() => {
-          if (speechTokenRef.current !== speechToken) {
+      const synth = window.speechSynthesis;
+      const chunks = splitSpeechTextChunks(speechText, 140);
+      const voices = synth.getVoices();
+
+      const speakChunk = (index: number) => {
+        if (speechTokenRef.current !== speechToken) {
+          return;
+        }
+        const chunkText = chunks[index];
+        if (!chunkText) {
+          finishSpeechSuccess();
+          return;
+        }
+        const utterance = new SpeechSynthesisUtterance(chunkText);
+        const preferredVoice = pickEnglishVoice(voices);
+        utterance.lang = preferredVoice?.lang || "en-US";
+        utterance.rate = Math.min(Math.max(SPEECH_RATE, 0.75), 1);
+        utterance.volume = 1;
+        if (preferredVoice) {
+          utterance.voice = preferredVoice;
+        }
+        utterance.onend = () => {
+          if (index < chunks.length - 1) {
+            window.setTimeout(() => speakChunk(index + 1), 40);
             return;
           }
-          if (!synth.speaking && !synth.pending) {
-            try {
-              synth.resume();
-              synth.speak(utterance);
-            } catch {
-              // ignore
-            }
+          finishSpeechSuccess();
+        };
+        utterance.onerror = () => {
+          if (index < chunks.length - 1) {
+            window.setTimeout(() => speakChunk(index + 1), 60);
+            return;
           }
-        }, 80);
-      }
+          setIsSpeaking(false);
+          setSpeakingSegmentId(null);
+          setNotice("본문 듣기 재생에 실패했습니다. 다시 눌러 주세요.");
+        };
+        synth.speak(utterance);
+      };
+
+      speakChunk(0);
     };
 
     setIsSpeaking(true);
     setSpeakingSegmentId(nextSpeakingSegmentId);
+    setNotice("발음 음성을 준비하는 중...");
 
-    // Never cancel mid-speech on timeout — that was cutting Galaxy Chrome listen short.
-    // Only mark complete if the engine already finished and onend was missed.
-    speechEndFallbackRef.current = window.setTimeout(() => {
-      if (speechTokenRef.current !== speechToken) {
-        return;
-      }
-      if (synth.speaking || synth.pending) {
-        // Still playing: check again later instead of cutting audio.
-        speechEndFallbackRef.current = window.setTimeout(() => {
+    // Phone-reliable path: server MP3 + HTMLAudioElement (not device speechSynthesis).
+    void (async () => {
+      try {
+        const response = await fetch("/api/tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify({ text: speechText, slow: true })
+        });
+        if (!response.ok) {
+          const payload = (await response.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(payload?.error || `TTS 실패 (${response.status})`);
+        }
+        const blob = await response.blob();
+        if (speechTokenRef.current !== speechToken) {
+          return;
+        }
+        if (!blob.size) {
+          throw new Error("empty audio");
+        }
+
+        const objectUrl = URL.createObjectURL(blob);
+        ttsObjectUrlRef.current = objectUrl;
+        const audio = new Audio();
+        audio.preload = "auto";
+        audio.setAttribute("playsinline", "true");
+        audio.src = objectUrl;
+        ttsAudioRef.current = audio;
+
+        audio.onended = () => {
+          finishSpeechSuccess();
+          setNotice("");
+        };
+        audio.onerror = () => {
           if (speechTokenRef.current !== speechToken) {
             return;
           }
-          if (!synth.speaking && !synth.pending) {
-            finishSpeechSuccess();
-          }
-        }, estimateSpeechDurationMs(speechText, SPEECH_RATE));
-        return;
-      }
-      finishSpeechSuccess();
-    }, estimateSpeechDurationMs(speechText, mobilePhone ? Math.min(SPEECH_RATE, 1) : SPEECH_RATE));
+          clearTtsAudio();
+          setNotice("음성 재생에 실패해 브라우저 음성으로 다시 시도합니다.");
+          playBrowserSpeechFallback();
+        };
 
-    // Must speak inside the user-gesture turn; do not await voice loading first.
-    const immediateVoices = synth.getVoices();
-    speakChunk(immediateVoices, 0);
-    if (!immediateVoices.length) {
-      void waitForSpeechVoices(1200).then((loadedVoices) => {
-        if (speechTokenRef.current !== speechToken || !loadedVoices.length) {
+        await audio.play();
+        if (speechTokenRef.current === speechToken) {
+          setNotice("발음을 듣고 있습니다. 다시 누르면 중지됩니다.");
+        }
+      } catch {
+        if (speechTokenRef.current !== speechToken) {
           return;
         }
-        if (!synth.speaking && !synth.pending) {
-          speakChunk(loadedVoices, chunkIndex);
-        }
-      });
-    }
+        setNotice("서버 음성을 쓰지 못해 브라우저 음성으로 재생합니다.");
+        playBrowserSpeechFallback();
+      }
+    })();
   };
 
   const stopNativePronunciation = () => {
     speechTokenRef.current += 1;
     clearSpeechKeepalive();
     clearSpeechEndFallback();
+    clearTtsAudio();
     try {
       window.speechSynthesis?.cancel();
     } catch {
