@@ -123,6 +123,65 @@ const isMissingColumnError = (error: unknown) => {
   );
 };
 
+const isUniqueViolationError = (error: unknown) => {
+  const normalized = toError(error);
+  const message = normalized.message.toLowerCase();
+  const code =
+    error && typeof error === "object" && "code" in error
+      ? String((error as { code?: unknown }).code ?? "")
+      : "";
+
+  return (
+    code === "23505" ||
+    message.includes("duplicate key") ||
+    message.includes("unique constraint") ||
+    message.includes("already exists")
+  );
+};
+
+/** Prefer latest row; avoid maybeSingle failures when duplicates exist. */
+const findPreviousSubmissionRow = async ({
+  assignmentId,
+  sessionId,
+  studentId
+}: {
+  assignmentId: string;
+  sessionId: string;
+  studentId: string;
+}): Promise<DbRow | null> => {
+  const supabase = getSupabaseAdmin();
+
+  const bySession = await supabase
+    .from("submissions")
+    .select("*")
+    .eq("session_id", sessionId)
+    .eq("student_id", studentId)
+    .order("submitted_at", { ascending: false })
+    .limit(1);
+
+  if (bySession.error && !isMissingColumnError(bySession.error)) {
+    throw toError(bySession.error);
+  }
+
+  if (!bySession.error && bySession.data?.[0]) {
+    return asRow(bySession.data[0]);
+  }
+
+  const byAssignment = await supabase
+    .from("submissions")
+    .select("*")
+    .eq("assignment_id", assignmentId)
+    .eq("student_id", studentId)
+    .order("submitted_at", { ascending: false })
+    .limit(1);
+
+  if (byAssignment.error) {
+    throw toError(byAssignment.error);
+  }
+
+  return byAssignment.data?.[0] ? asRow(byAssignment.data[0]) : null;
+};
+
 const buildAssignmentTitle = ({
   bookName,
   level,
@@ -764,32 +823,11 @@ export const createSupabaseSubmission = async (input: CreateSubmissionInput) => 
     );
   }
 
-  let previousSubmission: Record<string, unknown> | null = null;
-  const previousBySession = await supabase
-    .from("submissions")
-    .select("*")
-    .eq("session_id", sessionId)
-    .eq("student_id", studentId)
-    .maybeSingle();
-
-  if (previousBySession.error && !isMissingColumnError(previousBySession.error)) {
-    throw toError(previousBySession.error);
-  }
-
-  if (previousBySession.error && isMissingColumnError(previousBySession.error)) {
-    const previousByAssignment = await supabase
-      .from("submissions")
-      .select("*")
-      .eq("assignment_id", assignmentId)
-      .eq("student_id", studentId)
-      .maybeSingle();
-    if (previousByAssignment.error) {
-      throw toError(previousByAssignment.error);
-    }
-    previousSubmission = previousByAssignment.data ? asRow(previousByAssignment.data) : null;
-  } else {
-    previousSubmission = previousBySession.data ? asRow(previousBySession.data) : null;
-  }
+  let previousSubmission = await findPreviousSubmissionRow({
+    assignmentId,
+    sessionId: session.id,
+    studentId
+  });
 
   const previousSegments = normalizeSegmentRecordings(previousSubmission?.segment_recordings);
   const filesToRemove = [
@@ -862,6 +900,17 @@ export const createSupabaseSubmission = async (input: CreateSubmissionInput) => 
     session_id: session.id
   };
   let saved = await saveSubmission(withSession);
+
+  if (saved.error && isUniqueViolationError(saved.error) && !previousSubmission?.id) {
+    previousSubmission = await findPreviousSubmissionRow({
+      assignmentId,
+      sessionId: session.id,
+      studentId
+    });
+    if (previousSubmission?.id) {
+      saved = await saveSubmission(withSession);
+    }
+  }
 
   if (saved.error && isMissingColumnError(saved.error)) {
     const message = toError(saved.error).message.toLowerCase();
@@ -950,32 +999,11 @@ export const upsertSupabaseSegmentSubmission = async (input: UpsertSegmentSubmis
     );
   }
 
-  let previousSubmission: Record<string, unknown> | null = null;
-  const previousBySession = await supabase
-    .from("submissions")
-    .select("*")
-    .eq("session_id", sessionId)
-    .eq("student_id", studentId)
-    .maybeSingle();
-
-  if (previousBySession.error && !isMissingColumnError(previousBySession.error)) {
-    throw toError(previousBySession.error);
-  }
-
-  if (previousBySession.error && isMissingColumnError(previousBySession.error)) {
-    const previousByAssignment = await supabase
-      .from("submissions")
-      .select("*")
-      .eq("assignment_id", assignmentId)
-      .eq("student_id", studentId)
-      .maybeSingle();
-    if (previousByAssignment.error) {
-      throw toError(previousByAssignment.error);
-    }
-    previousSubmission = previousByAssignment.data ? asRow(previousByAssignment.data) : null;
-  } else {
-    previousSubmission = previousBySession.data ? asRow(previousBySession.data) : null;
-  }
+  let previousSubmission = await findPreviousSubmissionRow({
+    assignmentId,
+    sessionId: session.id,
+    studentId
+  });
 
   const previousSegments = normalizeSegmentRecordings(previousSubmission?.segment_recordings);
   const replaced = previousSegments.find(
@@ -1050,6 +1078,20 @@ export const upsertSupabaseSegmentSubmission = async (input: UpsertSegmentSubmis
     session_id: session.id
   });
 
+  if (saved.error && isUniqueViolationError(saved.error) && !previousSubmission?.id) {
+    previousSubmission = await findPreviousSubmissionRow({
+      assignmentId,
+      sessionId: session.id,
+      studentId
+    });
+    if (previousSubmission?.id) {
+      saved = await saveSubmission({
+        ...baseSubmissionPayload,
+        session_id: session.id
+      });
+    }
+  }
+
   if (saved.error && isMissingColumnError(saved.error)) {
     const message = toError(saved.error).message.toLowerCase();
     if (message.includes("segment_recordings")) {
@@ -1066,7 +1108,7 @@ export const upsertSupabaseSegmentSubmission = async (input: UpsertSegmentSubmis
   }
 
   if (saved.error) {
-    throw toError(saved.error);
+    throw toError(saved.error, "구간 제출 저장에 실패했습니다. 다시 시도해 주세요.");
   }
 
   const studentData = asRow(studentRow);

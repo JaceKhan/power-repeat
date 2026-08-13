@@ -1123,6 +1123,18 @@ export default function Home() {
       setStudentLoginForm((current) => ({ ...current, studentName: rememberedStudentName }));
     }
 
+    try {
+      const raw = window.sessionStorage.getItem("power-repeat-listened-segments");
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, string[]>;
+        if (parsed && typeof parsed === "object") {
+          setCompletedPrepSegments(parsed);
+        }
+      }
+    } catch {
+      // ignore
+    }
+
     void loadState();
   }, [loadState]);
 
@@ -1225,6 +1237,14 @@ export default function Home() {
     void unlockMobileAudio();
   };
 
+  const persistListenedSegments = (next: Record<string, string[]>) => {
+    try {
+      window.sessionStorage.setItem("power-repeat-listened-segments", JSON.stringify(next));
+    } catch {
+      // ignore quota / private mode
+    }
+  };
+
   const markPrepComplete = (sessionId: string, segmentId?: string) => {
     if (segmentId) {
       setCompletedPrepSegments((current) => {
@@ -1233,19 +1253,25 @@ export default function Home() {
           return current;
         }
 
-        return {
+        const next = {
           ...current,
           [sessionId]: [...currentSegments, segmentId]
         };
+        persistListenedSegments(next);
+        return next;
       });
       return;
     }
 
     if (prepSegments.length) {
-      setCompletedPrepSegments((current) => ({
-        ...current,
-        [sessionId]: prepSegments.map((segment) => segment.id)
-      }));
+      setCompletedPrepSegments((current) => {
+        const next = {
+          ...current,
+          [sessionId]: prepSegments.map((segment) => segment.id)
+        };
+        persistListenedSegments(next);
+        return next;
+      });
     }
   };
 
@@ -1900,20 +1926,65 @@ export default function Home() {
         recordingSec,
         1
       );
-      const formData = new FormData();
-      formData.append("assignmentId", selectedAssignment.id);
-      formData.append("sessionId", selectedSession.id);
-      formData.append("segmentIndex", String(activeSegmentIndex));
-      formData.append("segmentId", activeSegment.id);
-      formData.append("durationSec", String(durationForSubmit));
-      formData.append("totalSegments", String(Math.max(prepSegments.length, 1)));
-      formData.append("audio", audioPart, fileName);
 
-      const response = await fetch("/api/submissions/segments", {
-        method: "POST",
-        body: formData,
-        credentials: "same-origin"
-      });
+      const postSegmentSubmission = async (mode: "form" | "json") => {
+        if (mode === "form") {
+          const formData = new FormData();
+          formData.append("assignmentId", selectedAssignment.id);
+          formData.append("sessionId", selectedSession.id);
+          formData.append("segmentIndex", String(activeSegmentIndex));
+          formData.append("segmentId", activeSegment.id);
+          formData.append("durationSec", String(durationForSubmit));
+          formData.append("totalSegments", String(Math.max(prepSegments.length, 1)));
+          formData.append("audio", audioPart, fileName);
+          return fetch("/api/submissions/segments", {
+            method: "POST",
+            body: formData,
+            credentials: "same-origin"
+          });
+        }
+
+        const buffer = await uploadBlob.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        let binary = "";
+        const chunkSize = 0x8000;
+        for (let index = 0; index < bytes.length; index += chunkSize) {
+          binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
+        }
+        const audioBase64 = btoa(binary);
+        return fetch("/api/submissions/segments", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify({
+            assignmentId: selectedAssignment.id,
+            sessionId: selectedSession.id,
+            segmentIndex: activeSegmentIndex,
+            segmentId: activeSegment.id,
+            durationSec: durationForSubmit,
+            totalSegments: Math.max(prepSegments.length, 1),
+            audioBase64,
+            audioContentType: normalizedType,
+            fileName
+          })
+        });
+      };
+
+      let response: Response;
+      try {
+        response = await postSegmentSubmission("form");
+      } catch {
+        response = await postSegmentSubmission("json");
+      }
+
+      // Some phones corrupt multipart FormData; retry as JSON base64 once.
+      if (!response.ok && response.status !== 401 && response.status !== 403 && response.status !== 413) {
+        try {
+          response = await postSegmentSubmission("json");
+        } catch {
+          // keep original response handling below
+        }
+      }
 
       const payload = (await response.json().catch(() => null)) as
         | (Submission & { error?: string })
@@ -2348,16 +2419,29 @@ export default function Home() {
   };
 
   const openSubmissionReview = (className?: string) => {
-    const nextClass =
+    let nextClass =
       typeof className === "string" && className.trim()
         ? className.trim()
         : statusClassFilter !== "all"
           ? statusClassFilter
           : "all";
 
+    // Review list is class-scoped; auto-pick the class with the most waiting reviews.
     if (nextClass === "all") {
-      openAssignmentStatus();
-      return;
+      const ranked = statusBoardClassSummaries
+        .slice()
+        .sort(
+          (left, right) =>
+            right.reviewWaitingSlots - left.reviewWaitingSlots ||
+            right.submittedSlots - left.submittedSlots
+        );
+      nextClass =
+        ranked.find((item) => item.submittedSlots > 0 || item.reviewWaitingSlots > 0)?.name || "";
+      if (!nextClass) {
+        openAssignmentStatus();
+        setNotice("먼저 반을 선택한 뒤 녹음 제출 검토를 열어 주세요.");
+        return;
+      }
     }
 
     openStatusClassDetail(nextClass, "submission-review");
