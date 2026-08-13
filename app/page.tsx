@@ -470,6 +470,8 @@ export default function Home() {
   const timerRef = useRef<number | null>(null);
   const stopFinalizeTimerRef = useRef<number | null>(null);
   const recordingFinalizedRef = useRef(false);
+  const recordingSecRef = useRef(0);
+  const submitAfterStopRef = useRef(false);
   const speechTokenRef = useRef(0);
   const speechKeepaliveRef = useRef<number | null>(null);
   const speechEndFallbackRef = useRef<number | null>(null);
@@ -1264,8 +1266,27 @@ export default function Home() {
     }
   };
 
+  const prepareMicAfterTts = async () => {
+    stopNativePronunciation();
+    clearTtsAudio();
+    ensureMobileAudioUnlocked();
+    // Give the browser a beat to release the speaker route before opening the mic.
+    await new Promise<void>((resolve) => {
+      window.setTimeout(resolve, 180);
+    });
+  };
+
+  const setRecordingSeconds = (value: number | ((current: number) => number)) => {
+    setRecordingSec((current) => {
+      const next = typeof value === "function" ? value(current) : value;
+      recordingSecRef.current = next;
+      return next;
+    });
+  };
+
   const resetRecording = () => {
     recordingFinalizedRef.current = true;
+    submitAfterStopRef.current = false;
     clearStopFinalizeTimer();
     if (wavRecorderRef.current) {
       try {
@@ -1285,7 +1306,7 @@ export default function Home() {
     recorderRef.current = null;
     releaseMediaStream();
     setRecordingState("idle");
-    setRecordingSec(0);
+    setRecordingSeconds(0);
     revokeAudioPreview();
     setAudioBlob(null);
     stopNativePronunciation();
@@ -1309,6 +1330,8 @@ export default function Home() {
     const chunkType = typedChunk?.type || resolvedType;
     const blob = new Blob(chunksRef.current, { type: chunkType || resolvedType });
     recordedMimeTypeRef.current = blob.type || resolvedType;
+    const shouldSubmit = submitAfterStopRef.current;
+    submitAfterStopRef.current = false;
 
     if (!blob.size) {
       setRecordingState("idle");
@@ -1325,6 +1348,10 @@ export default function Home() {
       setNotice(
         `녹음 파일이 큽니다(${formatFileSize(blob.size)}). 제출 한도는 약 ${formatFileSize(MAX_UPLOAD_BYTES)}입니다. 다시 녹음하거나 더 짧은 파일로 제출해 주세요.`
       );
+      return;
+    }
+    if (shouldSubmit) {
+      void submitRecording({ blob, durationSec: Math.max(recordingSecRef.current, 1) });
       return;
     }
     setNotice("녹음이 준비되었습니다. 미리듣기로 확인한 뒤 제출하세요.");
@@ -1353,15 +1380,16 @@ export default function Home() {
     }
 
     try {
-      ensureMobileAudioUnlocked();
       if (recorderRef.current || wavRecorderRef.current) {
+        submitAfterStopRef.current = false;
         stopRecording();
       }
-      stopNativePronunciation();
+      await prepareMicAfterTts();
       clearStopFinalizeTimer();
       recordingFinalizedRef.current = false;
+      submitAfterStopRef.current = false;
       setRecordingState("idle");
-      setRecordingSec(0);
+      setRecordingSeconds(0);
       revokeAudioPreview();
       setAudioBlob(null);
       chunksRef.current = [];
@@ -1373,9 +1401,9 @@ export default function Home() {
         recordedMimeTypeRef.current = "audio/wav";
         wavRecorder.start();
         setRecordingState("recording");
-        setNotice("녹음 중입니다. 다 읽은 뒤 ‘녹음 끝내기’를 눌러 주세요.");
+        setNotice("녹음 중입니다. 다 읽은 뒤 ‘녹음 끝내고 제출’을 눌러 주세요.");
         timerRef.current = window.setInterval(() => {
-          setRecordingSec((seconds) => seconds + 1);
+          setRecordingSeconds((seconds) => seconds + 1);
         }, 1000);
         return;
       }
@@ -1425,6 +1453,7 @@ export default function Home() {
         stopTimer();
         releaseMediaStream();
         recorderRef.current = null;
+        submitAfterStopRef.current = false;
         setRecordingState("idle");
         setNotice("녹음 중 오류가 났습니다. Chrome에서 마이크 권한을 확인한 뒤 다시 시도해 주세요.");
       };
@@ -1433,15 +1462,16 @@ export default function Home() {
       };
 
       recorderRef.current = recorder;
-      recorder.start(1000);
+      recorder.start(250);
       setRecordingState("recording");
-      setNotice("녹음 중입니다. 다 읽은 뒤 ‘녹음 끝내기’를 눌러 주세요.");
+      setNotice("녹음 중입니다. 다 읽은 뒤 ‘녹음 끝내고 제출’을 눌러 주세요.");
       timerRef.current = window.setInterval(() => {
-        setRecordingSec((seconds) => seconds + 1);
+        setRecordingSeconds((seconds) => seconds + 1);
       }, 1000);
     } catch {
       stopTimer();
       releaseMediaStream();
+      submitAfterStopRef.current = false;
       if (wavRecorderRef.current) {
         try {
           wavRecorderRef.current.discard();
@@ -1465,12 +1495,15 @@ export default function Home() {
           stopTimer();
           recordingFinalizedRef.current = true;
           recordedMimeTypeRef.current = "audio/wav";
+          const elapsed = Math.max(recordingSecRef.current, wavRecorder.getElapsedSec(), 1);
+          setRecordingSeconds(elapsed);
+          const shouldSubmit = submitAfterStopRef.current;
+          submitAfterStopRef.current = false;
           if (!blob.size) {
             setRecordingState("idle");
             setNotice("녹음 파일이 비어 있습니다. 다시 녹음해 주세요.");
             return;
           }
-          setRecordingSec((current) => Math.max(current, wavRecorder.getElapsedSec()));
           setAudioBlob(blob);
           setAudioPreviewFromBlob(blob);
           setRecordingState("ready");
@@ -1480,9 +1513,14 @@ export default function Home() {
             );
             return;
           }
+          if (shouldSubmit) {
+            void submitRecording({ blob, durationSec: elapsed });
+            return;
+          }
           setNotice("녹음이 준비되었습니다. 미리듣기로 확인한 뒤 제출하세요.");
         } catch {
           stopTimer();
+          submitAfterStopRef.current = false;
           setRecordingState("idle");
           setNotice("녹음을 끝내지 못했습니다. 다시 녹음해 주세요.");
         }
@@ -1514,6 +1552,15 @@ export default function Home() {
     } catch {
       finalizeRecordingBlob(resolvedType);
     }
+  };
+
+  const stopRecordingAndSubmit = () => {
+    if (recordingState !== "recording") {
+      return;
+    }
+    submitAfterStopRef.current = true;
+    setNotice("녹음을 저장하고 제출하는 중...");
+    stopRecording();
   };
 
   const playNativePronunciation = (text?: string, segmentId?: string) => {
@@ -1656,7 +1703,20 @@ export default function Home() {
 
         audio.onended = () => {
           finishSpeechSuccess();
-          setNotice("");
+          setNotice("듣기 완료. 이제 녹음할 수 있어요.");
+        };
+        audio.ontimeupdate = () => {
+          if (speechTokenRef.current !== speechToken || !segmentId) {
+            return;
+          }
+          const duration = audio.duration;
+          if (!Number.isFinite(duration) || duration <= 0) {
+            return;
+          }
+          // Some phones skip onended; mark listen complete near the end.
+          if (audio.currentTime / duration >= 0.85) {
+            markPrepComplete(sessionId, segmentId);
+          }
         };
         audio.onerror = () => {
           if (speechTokenRef.current !== speechToken) {
@@ -1669,7 +1729,7 @@ export default function Home() {
 
         await audio.play();
         if (speechTokenRef.current === speechToken) {
-          setNotice("발음을 듣고 있습니다. 다시 누르면 중지됩니다.");
+          setNotice("발음을 듣고 있습니다. 끝까지 들으면 녹음할 수 있어요.");
         }
       } catch {
         if (speechTokenRef.current !== speechToken) {
@@ -1777,12 +1837,13 @@ export default function Home() {
     setNotice("로그아웃되었습니다.");
   };
 
-  const submitRecording = async () => {
+  const submitRecording = async (options?: { blob?: Blob; durationSec?: number }) => {
     if (isStudentPreview) {
       setNotice("선생님 미리보기에서는 제출할 수 없습니다.");
       return;
     }
-    if (!selectedAssignment || !selectedSession || !selectedStudent || !audioBlob || !activeSegment) {
+    const blobForSubmit = options?.blob ?? audioBlob;
+    if (!selectedAssignment || !selectedSession || !selectedStudent || !blobForSubmit || !activeSegment) {
       setNotice("제출할 녹음이 없습니다. 먼저 녹음하거나 파일을 선택해 주세요.");
       return;
     }
@@ -1792,14 +1853,14 @@ export default function Home() {
       return;
     }
 
-    if (audioBlob.size < 64) {
+    if (blobForSubmit.size < 64) {
       setNotice("녹음 파일이 비어 있습니다. 다시 녹음한 뒤 미리듣기로 확인해 주세요.");
       return;
     }
 
-    if (audioBlob.size > MAX_UPLOAD_BYTES) {
+    if (blobForSubmit.size > MAX_UPLOAD_BYTES) {
       setNotice(
-        `녹음 파일이 너무 큽니다(${formatFileSize(audioBlob.size)}). 제출 한도는 약 ${formatFileSize(MAX_UPLOAD_BYTES)}입니다. 앱에서 다시 녹음하거나 압축된 오디오로 제출해 주세요.`
+        `녹음 파일이 너무 큽니다(${formatFileSize(blobForSubmit.size)}). 제출 한도는 약 ${formatFileSize(MAX_UPLOAD_BYTES)}입니다. 앱에서 다시 녹음하거나 압축된 오디오로 제출해 주세요.`
       );
       return;
     }
@@ -1815,15 +1876,15 @@ export default function Home() {
     setIsSaving(true);
     try {
       const normalizedType =
-        (audioBlob.type || recordedMimeTypeRef.current || "audio/webm").split(";")[0]?.trim() ||
+        (blobForSubmit.type || recordedMimeTypeRef.current || "audio/webm").split(";")[0]?.trim() ||
         "audio/webm";
       const extension = getAudioFileExtension(normalizedType);
       const fileName = `segment-${selectedSession.id}-${activeSegmentIndex + 1}.${extension}`;
       // Rebuild blob with an explicit type — some Galaxy recordings have empty blob.type.
       const uploadBlob =
-        audioBlob.type && audioBlob.type === normalizedType
-          ? audioBlob
-          : new Blob([audioBlob], { type: normalizedType });
+        blobForSubmit.type && blobForSubmit.type === normalizedType
+          ? blobForSubmit
+          : new Blob([blobForSubmit], { type: normalizedType });
       let audioPart: Blob = uploadBlob;
       try {
         if (typeof File !== "undefined") {
@@ -1833,7 +1894,12 @@ export default function Home() {
         audioPart = uploadBlob;
       }
 
-      const durationForSubmit = Math.max(recordingSec, 1);
+      const durationForSubmit = Math.max(
+        options?.durationSec ?? 0,
+        recordingSecRef.current,
+        recordingSec,
+        1
+      );
       const formData = new FormData();
       formData.append("assignmentId", selectedAssignment.id);
       formData.append("sessionId", selectedSession.id);
@@ -1928,7 +1994,7 @@ export default function Home() {
     setAudioBlob(file);
     setAudioPreviewFromBlob(file);
     setRecordingState("ready");
-    setRecordingSec(0);
+    setRecordingSeconds(Math.max(1, Math.round(file.size / 16000)));
     if (file.size > MAX_UPLOAD_BYTES) {
       setNotice(
         `선택한 파일이 큽니다(${formatFileSize(file.size)}). 제출 한도는 약 ${formatFileSize(MAX_UPLOAD_BYTES)}입니다. 앱에서 다시 녹음해 주세요.`
@@ -4726,15 +4792,16 @@ export default function Home() {
                                 <button
                                   className="danger-button"
                                   type="button"
-                                  onClick={stopRecording}
+                                  disabled={isSaving}
+                                  onClick={stopRecordingAndSubmit}
                                 >
-                                  녹음 끝내기
+                                  녹음 끝내고 제출
                                 </button>
                               ) : (
                                 <button
                                   className="primary-button"
                                   type="button"
-                                  disabled={!activeSegmentListened}
+                                  disabled={!activeSegmentListened || isSaving}
                                   onClick={startRecording}
                                 >
                                   녹음 시작
@@ -4749,7 +4816,7 @@ export default function Home() {
                               <audio controls playsInline preload="metadata" src={audioPreviewUrl} />
                             ) : null}
                             <div className="button-row">
-                              <button type="button" onClick={resetRecording}>
+                              <button type="button" onClick={resetRecording} disabled={isSaving}>
                                 다시 녹음
                               </button>
                               <button
@@ -4757,10 +4824,11 @@ export default function Home() {
                                 disabled={
                                   isSaving ||
                                   !activeSegmentListened ||
+                                  !audioBlob ||
                                   Boolean(audioBlob && audioBlob.size > MAX_UPLOAD_BYTES)
                                 }
                                 type="button"
-                                onClick={submitRecording}
+                                onClick={() => void submitRecording()}
                               >
                                 {isSaving
                                   ? "제출 중..."
@@ -4770,7 +4838,7 @@ export default function Home() {
                               </button>
                             </div>
                             <p className="helper-text">
-                              A: 모든 구간 제출 · B: 일부만 제출 · 미제출: 아직 없음
+                              듣기 → 녹음 시작 → ‘녹음 끝내고 제출’ · A는 모든 구간 제출
                             </p>
                           </>
                         ) : (
