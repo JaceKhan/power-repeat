@@ -38,6 +38,10 @@ alter table submissions
 
 구간별 제출을 쓰려면 `segment_recordings` 컬럼이 필요합니다. 없으면 구간 제출 API가 마이그레이션 안내 오류를 반환합니다.
 
+학생 녹음은 가능하면 **브라우저 → Supabase Storage 직접 업로드**(서명 URL)를 사용합니다.
+Vercel API 본문 한도(~4.5MB)를 피하기 위함이며, 실패 시에만 기존처럼 API 경유 업로드로 다시 시도합니다.
+추가 SQL은 필요 없고 `recordings` 버킷만 있으면 됩니다.
+
 선택적으로 `student_ids` 컬럼을 추가하면 전용 컬럼으로도 저장됩니다.
 
 ```sql

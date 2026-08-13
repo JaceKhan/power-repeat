@@ -22,6 +22,7 @@ import {
 import {
   createSupabaseAssignment,
   createSupabaseClassGroup,
+  createSupabaseSegmentUploadUrl,
   createSupabaseStudent,
   createSupabaseSubmission,
   deleteSupabaseAssignment,
@@ -30,8 +31,17 @@ import {
   getSupabaseHomeworkState,
   readSupabaseAudio,
   reviewSupabaseSubmission,
-  upsertSupabaseSegmentSubmission
+  upsertSupabaseSegmentSubmission,
+  type SegmentUploadUrlResult
 } from "@/lib/supabase-homework";
+
+export type { SegmentUploadUrlResult };
+
+export type SegmentUploadUrlResponse =
+  | SegmentUploadUrlResult
+  | {
+      mode: "proxy";
+    };
 
 export type { SegmentRecording };
 
@@ -157,7 +167,10 @@ type UpsertSegmentSubmissionInput = {
   segmentId: string;
   durationSec: number;
   totalSegments: number;
-  audio: File;
+  audio?: File;
+  audioFileName?: string;
+  audioContentType?: string;
+  uploadTicket?: string;
 };
 
 type CreateClassInput = {
@@ -847,6 +860,19 @@ export const createSubmission = async (input: CreateSubmissionInput) => {
   await writeData(data);
 
   return submission;
+};
+
+export const createSegmentUploadUrl = async ({
+  studentId,
+  contentType
+}: {
+  studentId: string;
+  contentType: string;
+}): Promise<SegmentUploadUrlResponse> => {
+  if (!isSupabaseConfigured()) {
+    return { mode: "proxy" };
+  }
+  return createSupabaseSegmentUploadUrl({ studentId, contentType });
 };
 
 export const upsertSegmentSubmission = async (input: UpsertSegmentSubmissionInput) => {
