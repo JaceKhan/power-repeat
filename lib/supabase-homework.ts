@@ -24,6 +24,7 @@ import {
   upsertSegmentRecordingList,
   type SegmentRecording
 } from "@/lib/submission-grade";
+import { createUploadTicket, verifyUploadTicket } from "@/lib/upload-ticket";
 
 type CreateAssignmentInput = {
   title?: string;
@@ -59,7 +60,21 @@ type UpsertSegmentSubmissionInput = {
   segmentId: string;
   durationSec: number;
   totalSegments: number;
-  audio: File;
+  /** Legacy proxy upload through the API. */
+  audio?: File;
+  /** Direct browser → Supabase upload path (basename only). */
+  audioFileName?: string;
+  audioContentType?: string;
+  uploadTicket?: string;
+};
+
+export type SegmentUploadUrlResult = {
+  mode: "direct";
+  signedUrl: string;
+  path: string;
+  token: string;
+  uploadTicket: string;
+  contentType: string;
 };
 
 type CreateClassInput = {
@@ -123,6 +138,27 @@ const isMissingColumnError = (error: unknown) => {
   );
 };
 
+const isUniqueViolationError = (error: unknown) => {
+  const normalized = toError(error);
+  const message = normalized.message.toLowerCase();
+  const code =
+    error && typeof error === "object" && "code" in error
+      ? String((error as { code?: unknown }).code ?? "")
+      : "";
+
+  return (
+    code === "23505" ||
+    message.includes("duplicate key") ||
+    message.includes("unique constraint") ||
+    message.includes("already exists")
+  );
+};
+
+const isSafeAudioFileName = (fileName: string) =>
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(webm|wav|mp3|m4a|ogg|aac|flac)$/i.test(
+    fileName
+  );
+
 const buildAssignmentTitle = ({
   bookName,
   level,
@@ -180,6 +216,99 @@ const getAudioExtension = (audio: File) => {
 type DbRow = Record<string, unknown>;
 
 const asRow = (value: unknown): DbRow => (value && typeof value === "object" ? (value as DbRow) : {});
+
+/** Prefer latest row; avoid maybeSingle failures when duplicates exist. */
+const findPreviousSubmissionRow = async ({
+  assignmentId,
+  sessionId,
+  studentId
+}: {
+  assignmentId: string;
+  sessionId: string;
+  studentId: string;
+}): Promise<DbRow | null> => {
+  const supabase = getSupabaseAdmin();
+
+  const bySession = await supabase
+    .from("submissions")
+    .select("*")
+    .eq("session_id", sessionId)
+    .eq("student_id", studentId)
+    .order("submitted_at", { ascending: false })
+    .limit(1);
+
+  if (bySession.error && !isMissingColumnError(bySession.error)) {
+    throw toError(bySession.error);
+  }
+
+  if (!bySession.error && bySession.data?.[0]) {
+    return asRow(bySession.data[0]);
+  }
+
+  const byAssignment = await supabase
+    .from("submissions")
+    .select("*")
+    .eq("assignment_id", assignmentId)
+    .eq("student_id", studentId)
+    .order("submitted_at", { ascending: false })
+    .limit(1);
+
+  if (byAssignment.error) {
+    throw toError(byAssignment.error);
+  }
+
+  return byAssignment.data?.[0] ? asRow(byAssignment.data[0]) : null;
+};
+
+const assertUploadedAudioExists = async (audioFileName: string) => {
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase.storage.from(RECORDINGS_BUCKET).download(audioFileName);
+  if (error || !data) {
+    throw toError(error, "업로드된 녹음 파일을 찾지 못했습니다. 다시 제출해 주세요.");
+  }
+  const size = typeof data.size === "number" ? data.size : (await data.arrayBuffer()).byteLength;
+  if (!size) {
+    throw new Error("업로드된 녹음 파일이 비어 있습니다. 다시 녹음해 주세요.");
+  }
+};
+
+export const createSupabaseSegmentUploadUrl = async ({
+  studentId,
+  contentType
+}: {
+  studentId: string;
+  contentType: string;
+}): Promise<SegmentUploadUrlResult> => {
+  assertText(studentId, "studentId");
+  const supabase = getSupabaseAdmin();
+  const normalizedType = (contentType || "audio/webm").split(";")[0]?.trim() || "audio/webm";
+  const fakeFile = {
+    name: `segment.${contentTypeToExtension[normalizedType] || "webm"}`,
+    type: normalizedType
+  } as File;
+  const extension = getAudioExtension(fakeFile);
+  const audioPath = `${randomUUID()}.${extension}`;
+
+  const { data, error } = await supabase.storage
+    .from(RECORDINGS_BUCKET)
+    .createSignedUploadUrl(audioPath, { upsert: true });
+
+  if (error || !data?.signedUrl || !data.path || !data.token) {
+    throw toError(
+      error,
+      "직접 업로드 URL을 만들지 못했습니다. Supabase recordings 버킷을 확인해 주세요."
+    );
+  }
+
+  return {
+    mode: "direct",
+    signedUrl: data.signedUrl,
+    path: data.path,
+    token: data.token,
+    uploadTicket: createUploadTicket(studentId, data.path),
+    contentType: normalizedType
+  };
+};
 
 const getString = (row: DbRow, key: string) => String(row[key] ?? "");
 
@@ -913,7 +1042,9 @@ export const upsertSupabaseSegmentSubmission = async (input: UpsertSegmentSubmis
   const studentId = assertText(input.studentId, "studentId");
   const segmentId = assertText(input.segmentId, "segmentId");
 
-  if (!input.audio || input.audio.size === 0) {
+  const hasDirectUpload = Boolean(input.audioFileName?.trim());
+  const hasProxyUpload = Boolean(input.audio && input.audio.size > 0);
+  if (!hasDirectUpload && !hasProxyUpload) {
     throw new Error("audio is required");
   }
 
@@ -950,32 +1081,11 @@ export const upsertSupabaseSegmentSubmission = async (input: UpsertSegmentSubmis
     );
   }
 
-  let previousSubmission: Record<string, unknown> | null = null;
-  const previousBySession = await supabase
-    .from("submissions")
-    .select("*")
-    .eq("session_id", sessionId)
-    .eq("student_id", studentId)
-    .maybeSingle();
-
-  if (previousBySession.error && !isMissingColumnError(previousBySession.error)) {
-    throw toError(previousBySession.error);
-  }
-
-  if (previousBySession.error && isMissingColumnError(previousBySession.error)) {
-    const previousByAssignment = await supabase
-      .from("submissions")
-      .select("*")
-      .eq("assignment_id", assignmentId)
-      .eq("student_id", studentId)
-      .maybeSingle();
-    if (previousByAssignment.error) {
-      throw toError(previousByAssignment.error);
-    }
-    previousSubmission = previousByAssignment.data ? asRow(previousByAssignment.data) : null;
-  } else {
-    previousSubmission = previousBySession.data ? asRow(previousBySession.data) : null;
-  }
+  let previousSubmission = await findPreviousSubmissionRow({
+    assignmentId,
+    sessionId: session.id,
+    studentId
+  });
 
   const previousSegments = normalizeSegmentRecordings(previousSubmission?.segment_recordings);
   const replaced = previousSegments.find(
@@ -985,22 +1095,39 @@ export const upsertSupabaseSegmentSubmission = async (input: UpsertSegmentSubmis
     await supabase.storage.from(RECORDINGS_BUCKET).remove([replaced.audioFileName]);
   }
 
-  const extension = getAudioExtension(input.audio);
-  const audioPath = `${randomUUID()}.${extension}`;
-  const audioBuffer = Buffer.from(await input.audio.arrayBuffer());
-  const contentType = (input.audio.type || "audio/webm").split(";")[0]?.trim() || "audio/webm";
-  const { error: uploadError } = await supabase.storage
-    .from(RECORDINGS_BUCKET)
-    .upload(audioPath, audioBuffer, {
-      contentType,
-      upsert: true
-    });
+  let audioPath = "";
+  let contentType = "audio/webm";
 
-  if (uploadError) {
-    throw toError(
-      uploadError,
-      "녹음 파일 업로드에 실패했습니다. Supabase recordings 버킷과 정책을 확인해 주세요."
-    );
+  if (hasDirectUpload) {
+    audioPath = path.basename(String(input.audioFileName).trim());
+    if (!isSafeAudioFileName(audioPath)) {
+      throw new Error("invalid audio file name");
+    }
+    if (!input.uploadTicket || !verifyUploadTicket(input.uploadTicket, studentId, audioPath)) {
+      throw new Error("업로드 권한이 만료되었거나 올바르지 않습니다. 다시 제출해 주세요.");
+    }
+    contentType =
+      (input.audioContentType || "audio/webm").split(";")[0]?.trim() || "audio/webm";
+    await assertUploadedAudioExists(audioPath);
+  } else {
+    const audio = input.audio as File;
+    const extension = getAudioExtension(audio);
+    audioPath = `${randomUUID()}.${extension}`;
+    const audioBuffer = Buffer.from(await audio.arrayBuffer());
+    contentType = (audio.type || "audio/webm").split(";")[0]?.trim() || "audio/webm";
+    const { error: uploadError } = await supabase.storage
+      .from(RECORDINGS_BUCKET)
+      .upload(audioPath, audioBuffer, {
+        contentType,
+        upsert: true
+      });
+
+    if (uploadError) {
+      throw toError(
+        uploadError,
+        "녹음 파일 업로드에 실패했습니다. Supabase recordings 버킷과 정책을 확인해 주세요."
+      );
+    }
   }
 
   const durationSec = Math.max(Math.round(input.durationSec), 1);
@@ -1010,7 +1137,7 @@ export const upsertSupabaseSegmentSubmission = async (input: UpsertSegmentSubmis
     segmentId,
     audioFileName: audioPath,
     audioUrl: `/api/audio/${audioPath}`,
-    audioContentType: input.audio.type || "audio/webm",
+    audioContentType: contentType,
     durationSec,
     submittedAt: now
   };
@@ -1050,6 +1177,20 @@ export const upsertSupabaseSegmentSubmission = async (input: UpsertSegmentSubmis
     session_id: session.id
   });
 
+  if (saved.error && isUniqueViolationError(saved.error) && !previousSubmission?.id) {
+    previousSubmission = await findPreviousSubmissionRow({
+      assignmentId,
+      sessionId: session.id,
+      studentId
+    });
+    if (previousSubmission?.id) {
+      saved = await saveSubmission({
+        ...baseSubmissionPayload,
+        session_id: session.id
+      });
+    }
+  }
+
   if (saved.error && isMissingColumnError(saved.error)) {
     const message = toError(saved.error).message.toLowerCase();
     if (message.includes("segment_recordings")) {
@@ -1066,7 +1207,7 @@ export const upsertSupabaseSegmentSubmission = async (input: UpsertSegmentSubmis
   }
 
   if (saved.error) {
-    throw toError(saved.error);
+    throw toError(saved.error, "구간 제출 저장에 실패했습니다. 다시 시도해 주세요.");
   }
 
   const studentData = asRow(studentRow);

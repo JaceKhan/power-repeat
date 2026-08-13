@@ -387,7 +387,8 @@ const buildFormWithAssignedDates = (
 };
 
 /** Keep speech uploads under Vercel's ~4.5MB request body limit. */
-const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
+/** Direct Supabase upload bypasses the Vercel ~4.5MB body limit; keep a generous phone-safe cap. */
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 /** Speech-quality bitrate; ~5 min ≈ 1.8MB (default Chrome bitrate can hit ~4–5MB). */
 const SPEECH_AUDIO_BITS_PER_SECOND = 48_000;
 
@@ -1874,6 +1875,7 @@ export default function Home() {
     }
 
     setIsSaving(true);
+    setNotice("녹음을 올리는 중...");
     try {
       const normalizedType =
         (blobForSubmit.type || recordedMimeTypeRef.current || "audio/webm").split(";")[0]?.trim() ||
@@ -1900,43 +1902,138 @@ export default function Home() {
         recordingSec,
         1
       );
-      const formData = new FormData();
-      formData.append("assignmentId", selectedAssignment.id);
-      formData.append("sessionId", selectedSession.id);
-      formData.append("segmentIndex", String(activeSegmentIndex));
-      formData.append("segmentId", activeSegment.id);
-      formData.append("durationSec", String(durationForSubmit));
-      formData.append("totalSegments", String(Math.max(prepSegments.length, 1)));
-      formData.append("audio", audioPart, fileName);
 
-      const response = await fetch("/api/submissions/segments", {
-        method: "POST",
-        body: formData,
-        credentials: "same-origin"
-      });
-
-      const payload = (await response.json().catch(() => null)) as
-        | (Submission & { error?: string })
-        | { error?: string }
-        | null;
-
-      if (!response.ok) {
-        if (response.status === 413) {
+      const parseSubmissionResponse = async (response: Response) => {
+        const payload = (await response.json().catch(() => null)) as
+          | (Submission & { error?: string })
+          | { error?: string }
+          | null;
+        if (!response.ok) {
+          if (response.status === 413) {
+            throw new Error(
+              `녹음 파일이 서버 업로드 한도를 초과했습니다. 앱에서 다시 녹음해 주세요. (현재 ${formatFileSize(uploadBlob.size)})`
+            );
+          }
+          if (response.status === 401 || response.status === 403) {
+            throw new Error("로그인이 만료되었습니다. 다시 로그인한 뒤 제출해 주세요.");
+          }
           throw new Error(
-            `녹음 파일이 서버 업로드 한도를 초과했습니다. 앱에서 다시 녹음해 주세요. (현재 ${formatFileSize(uploadBlob.size)})`
+            payload && "error" in payload && payload.error
+              ? payload.error
+              : `제출 실패 (${response.status}). 파일 크기 ${formatFileSize(uploadBlob.size)}, 형식 ${normalizedType}`
           );
         }
-        if (response.status === 401 || response.status === 403) {
-          throw new Error("로그인이 만료되었습니다. 다시 로그인한 뒤 제출해 주세요.");
+        return payload as Submission;
+      };
+
+      const uploadDirectToSignedUrl = async (signedUrl: string) => {
+        // Raw body first (simple for phones), then FormData style used by supabase-js.
+        let uploadResponse = await fetch(signedUrl, {
+          method: "PUT",
+          headers: {
+            "Content-Type": normalizedType,
+            "x-upsert": "true"
+          },
+          body: uploadBlob
+        });
+        if (uploadResponse.ok) {
+          return;
         }
-        throw new Error(
-          payload && "error" in payload && payload.error
-            ? payload.error
-            : `제출 실패 (${response.status}). 파일 크기 ${formatFileSize(uploadBlob.size)}, 형식 ${normalizedType}`
-        );
+        const form = new FormData();
+        form.append("cacheControl", "3600");
+        form.append("", audioPart, fileName);
+        uploadResponse = await fetch(signedUrl, {
+          method: "PUT",
+          headers: { "x-upsert": "true" },
+          body: form
+        });
+        if (!uploadResponse.ok) {
+          throw new Error(
+            `스토리지 직접 업로드 실패 (${uploadResponse.status}). 네트워크를 확인한 뒤 다시 시도해 주세요.`
+          );
+        }
+      };
+
+      let submission: Submission | null = null;
+      let preferProxy = false;
+
+      // Preferred path: browser → Supabase Storage (skips Vercel body limit).
+      const urlResponse = await fetch("/api/submissions/segments/upload-url", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ contentType: normalizedType })
+      });
+      const urlPayload = (await urlResponse.json().catch(() => null)) as
+        | {
+            mode?: "direct" | "proxy";
+            signedUrl?: string;
+            path?: string;
+            uploadTicket?: string;
+            error?: string;
+          }
+        | null;
+
+      if (urlResponse.status === 401 || urlResponse.status === 403) {
+        throw new Error("로그인이 만료되었습니다. 다시 로그인한 뒤 제출해 주세요.");
       }
 
-      const submission = payload as Submission;
+      if (
+        urlResponse.ok &&
+        urlPayload?.mode === "direct" &&
+        urlPayload.signedUrl &&
+        urlPayload.path &&
+        urlPayload.uploadTicket
+      ) {
+        try {
+          setNotice("녹음을 클라우드에 올리는 중...");
+          await uploadDirectToSignedUrl(urlPayload.signedUrl);
+        } catch {
+          preferProxy = true;
+        }
+
+        if (!preferProxy) {
+          setNotice("제출 기록 저장 중...");
+          const finalizeResponse = await fetch("/api/submissions/segments", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            credentials: "same-origin",
+            body: JSON.stringify({
+              assignmentId: selectedAssignment.id,
+              sessionId: selectedSession.id,
+              segmentIndex: activeSegmentIndex,
+              segmentId: activeSegment.id,
+              durationSec: durationForSubmit,
+              totalSegments: Math.max(prepSegments.length, 1),
+              audioFileName: urlPayload.path,
+              audioContentType: normalizedType,
+              uploadTicket: urlPayload.uploadTicket
+            })
+          });
+          submission = await parseSubmissionResponse(finalizeResponse);
+        }
+      } else {
+        preferProxy = true;
+      }
+
+      if (!submission) {
+        setNotice("서버로 녹음을 올리는 중...");
+        const formData = new FormData();
+        formData.append("assignmentId", selectedAssignment.id);
+        formData.append("sessionId", selectedSession.id);
+        formData.append("segmentIndex", String(activeSegmentIndex));
+        formData.append("segmentId", activeSegment.id);
+        formData.append("durationSec", String(durationForSubmit));
+        formData.append("totalSegments", String(Math.max(prepSegments.length, 1)));
+        formData.append("audio", audioPart, fileName);
+
+        const response = await fetch("/api/submissions/segments", {
+          method: "POST",
+          body: formData,
+          credentials: "same-origin"
+        });
+        submission = await parseSubmissionResponse(response);
+      }
       const previousGrade = previousSubmission?.grade;
       setSubmissions((current) => [
         submission,

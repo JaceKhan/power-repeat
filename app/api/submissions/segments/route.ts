@@ -14,6 +14,37 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Student access required" }, { status: 403 });
     }
 
+    const contentType = request.headers.get("content-type") || "";
+
+    if (contentType.includes("application/json")) {
+      const body = (await request.json()) as {
+        assignmentId?: string;
+        sessionId?: string;
+        segmentIndex?: number;
+        segmentId?: string;
+        durationSec?: number;
+        totalSegments?: number;
+        audioFileName?: string;
+        audioContentType?: string;
+        uploadTicket?: string;
+      };
+
+      const submission = await upsertSegmentSubmission({
+        assignmentId: String(body.assignmentId ?? ""),
+        sessionId: String(body.sessionId ?? ""),
+        studentId: user.studentId,
+        segmentIndex: Number(body.segmentIndex ?? 0),
+        segmentId: String(body.segmentId ?? ""),
+        durationSec: Number(body.durationSec ?? 0),
+        totalSegments: Number(body.totalSegments ?? 0),
+        audioFileName: body.audioFileName,
+        audioContentType: body.audioContentType,
+        uploadTicket: body.uploadTicket
+      });
+
+      return NextResponse.json(submission, { status: 201 });
+    }
+
     const formData = await request.formData();
     const audioValue = formData.get("audio");
 
